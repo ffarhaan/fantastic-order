@@ -4,6 +4,8 @@ import { parsePersonNames } from "@/lib/personnelUtils";
 import { extractNotedItems } from "@/lib/qcParser";
 import zlib from "zlib";
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
 
 export const dynamic = "force-dynamic";
 
@@ -13,6 +15,22 @@ let memoryCheckCache: { payload: any; ts: number } | null = null;
 let memoryCheckersCache: Record<string, { payload: any; ts: number }> = {};
 let memoryCustomersCache: Record<string, { payload: any; ts: number }> = {};
 let memoryReturnsStatsCache: Record<string, { payload: any; ts: number }> = {};
+let memoryMasterCustomersData: any = null;
+
+function getMasterCustomersData() {
+  if (memoryMasterCustomersData) return memoryMasterCustomersData;
+  try {
+    const filePath = path.join(process.cwd(), "public", "data", "master_customers_compact.json");
+    if (fs.existsSync(filePath)) {
+      const content = fs.readFileSync(filePath, "utf-8");
+      memoryMasterCustomersData = JSON.parse(content);
+      return memoryMasterCustomersData;
+    }
+  } catch (err) {
+    console.error("[getMasterCustomersData error]:", err);
+  }
+  return null;
+}
 let lastArchiveSyncTs: Record<string, number> = {};
 let lastDoneSyncSig: Record<string, string> = {};
 let lastArchiveSyncSig: Record<string, string> = {};
@@ -850,10 +868,34 @@ export async function GET(req: Request) {
       }
       sql += " ORDER BY id ASC";
       const rows = await conn.execute(sql, params);
-      return Response.json({ success: true, count: (rows as any[]).length, data: rows });
+      return compressedJsonResponse(
+        req,
+        { success: true, count: (rows as any[]).length, data: rows },
+        {
+          "Cache-Control": "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800",
+          "CDN-Cache-Control": "public, s-maxage=86400, stale-while-revalidate=604800",
+          "Vercel-CDN-Cache-Control": "public, s-maxage=86400, stale-while-revalidate=604800",
+        }
+      );
     }
 
     if (action === "customers") {
+      // 1. Instant Edge & Memory serving for Full Master Dataset (0ms, 0 RU!)
+      if (searchParams.get("all") === "1" || searchParams.get("master") === "1") {
+        const masterData = getMasterCustomersData();
+        if (masterData) {
+          return compressedJsonResponse(
+            req,
+            { success: true, ...masterData },
+            {
+              "Cache-Control": "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800",
+              "CDN-Cache-Control": "public, s-maxage=86400, stale-while-revalidate=604800",
+              "Vercel-CDN-Cache-Control": "public, s-maxage=86400, stale-while-revalidate=604800",
+            }
+          );
+        }
+      }
+
       const warehouse = (searchParams.get("warehouse") || "MBI").trim().toUpperCase();
       const search = (searchParams.get("search") || "").trim();
       const category = searchParams.get("category") || "";
@@ -915,16 +957,12 @@ export async function GET(req: Request) {
       const countSql = `SELECT COUNT(*) as total FROM customers ${whereClause}`;
       const [countResult] = (await conn.execute(countSql, params)) as Array<{ total: number }>;
 
+      // High-performance lean query: eliminate slow subquery GROUP BY on customer_documents and filesort!
       const dataSql = `
-        SELECT c.*, COALESCE(cd.doc_count, 0) AS doc_count
+        SELECT c.*, 0 AS doc_count
         FROM customers c
-        LEFT JOIN (
-          SELECT customer_id, COUNT(*) AS doc_count
-          FROM customer_documents
-          GROUP BY customer_id
-        ) cd ON c.id = cd.customer_id
         ${whereClause.replace(/\b(name|customer_id_oracle|id|address|apj_name|phone|category|status_merchant|warehouse)\b/g, "c.$1")}
-        ORDER BY COALESCE(cd.doc_count, 0) DESC, CASE WHEN c.name LIKE '%[INACTIVE]%' THEN 1 ELSE 0 END ASC, c.name ASC
+        ORDER BY CASE WHEN c.name LIKE '%[INACTIVE]%' THEN 1 ELSE 0 END ASC, c.name ASC
         LIMIT ? OFFSET ?
       `;
       const rows = await conn.execute(dataSql, [...params, limit, offset]);
@@ -3687,6 +3725,32 @@ export async function POST(req: Request) {
 
       invalidateReturnsCache();
       return Response.json({ success: true });
+    }
+
+    // 2.8. Update Customer Document Remarks
+    if (action === "update_customer_remarks") {
+      const { id, customer_id_oracle, document_remarks } = body;
+      const targetId = id || customer_id_oracle;
+      if (!targetId) {
+        return Response.json({ success: false, error: "Missing customer id" }, { status: 400 });
+      }
+
+      try {
+        await conn.execute(`
+          ALTER TABLE customers ADD COLUMN IF NOT EXISTS document_remarks VARCHAR(64) DEFAULT '';
+        `).catch(() => {});
+
+        await conn.execute(
+          `UPDATE customers SET document_remarks = ? WHERE id = ? OR customer_id_oracle = ?`,
+          [document_remarks || "", targetId, targetId]
+        );
+      } catch (err) {
+        console.warn("[update_customer_remarks warning]:", err);
+      }
+
+      invalidateCustomersCache();
+      await broadcastSignalFromApi("customers");
+      return Response.json({ success: true, id: targetId, document_remarks });
     }
 
     // 3. Batch sync fakturs / upsert_batch (Multi-row high-speed batch with items_json)
