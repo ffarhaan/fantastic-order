@@ -316,7 +316,7 @@ export default function ExportExcelModal({
       else belumCount++;
       if (g.isRetur) returCount++;
       if (g.isDoubleInv) doubleCount++;
-      itemCount += g.items?.length || g.totalItems || 1;
+      itemCount += g.totalItems || 1;
       totalRp += (g.totalHarga || 0) * 1.11;
     }
     return {

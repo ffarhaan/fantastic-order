@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useMemo, useEffect, useCallback, useRef, useDeferredValue, Fragment } from "react";
+import dynamic from "next/dynamic";
 import * as XLSX from "xlsx";
 import {
   parseExcelFile,
@@ -49,28 +50,27 @@ import {
 import { playShipmentChime, isShipmentSoundEnabled, setShipmentSoundEnabled } from "@/lib/soundEffects";
 import { subscribeToDoCheckerLive } from "@/lib/doCheckerService";
 import { extractNotedItems } from "@/lib/qcParser";
-import { syncFaktursToTiDB, syncFaktursToTiDBBackground, syncMissingFaktursToTiDB, reconcileMissingFromTiDB, syncPrintStatusToTiDBBackground, fetchFaktursFromTiDB, getLocalCachedFakturs, setLocalCachedFakturs, setLocalCachedPrintState, clearLocalCachedFakturs, clearAllFaktursInTiDB, checkTiDBUpdates, fetchTiDBDelta } from "@/lib/tidbService";
-import MasterApotekModal from "@/components/MasterApotekModal";
-import MasterProductModal from "@/components/MasterProductModal";
+import { syncFaktursToTiDB, syncFaktursToTiDBBackground, syncMissingFaktursToTiDB, reconcileMissingFromTiDB, syncPrintStatusToTiDBBackground, fetchFaktursFromTiDB, fetchFaktursLiteFromTiDB, fetchSingleFakturByKey, getLocalCachedFakturs, getLocalCachedItemsMap, setLocalCachedFakturs, setLocalCachedPrintState, setLocalCachedParetoEntry, clearLocalCachedFakturs, clearAllFaktursInTiDB, checkTiDBUpdates, fetchTiDBDelta } from "@/lib/tidbService";
 import LoginModal, { AppUser } from "@/components/LoginModal";
-import ReportQcView from "@/components/ReportQcView";
-import AccountApprovalModal from "@/components/AccountApprovalModal";
 import UserProfileModal from "@/components/UserProfileModal";
 import ChangePasswordModal from "@/components/ChangePasswordModal";
-import ExportExcelModal from "@/components/ExportExcelModal";
-import ReturnsView from "@/components/ReturnsView";
-import CustomersView from "@/components/CustomersView";
-import DatabaseStatsModal from "@/components/DatabaseStatsModal";
-import ActivityLogModal from "@/components/ActivityLogModal";
-import HowToUseModal from "@/components/HowToUseModal";
 import QcAnnouncementModal from "@/components/QcAnnouncementModal";
-import ParetoAnalysisView, {
-  ParetoCategoryItem,
-  ParetoProductItem,
-  ParetoCustomerItem,
-} from "@/components/ParetoAnalysisView";
+import { FakturTableBody, type FakturTableNavCtrl } from "@/components/FakturTableRow";
+import type { ParetoCategoryItem, ParetoProductItem, ParetoCustomerItem } from "@/components/ParetoAnalysisView";
 import { recordActivityLog } from "@/lib/activityLogger";
 import MaintenanceScreen from "@/components/MaintenanceScreen";
+
+const MasterApotekModal = dynamic(() => import("@/components/MasterApotekModal"), { ssr: false });
+const MasterProductModal = dynamic(() => import("@/components/MasterProductModal"), { ssr: false });
+const ReportQcView = dynamic(() => import("@/components/ReportQcView"), { ssr: false });
+const AccountApprovalModal = dynamic(() => import("@/components/AccountApprovalModal"), { ssr: false });
+const ExportExcelModal = dynamic(() => import("@/components/ExportExcelModal"), { ssr: false });
+const ReturnsView = dynamic(() => import("@/components/ReturnsView"), { ssr: false });
+const CustomersView = dynamic(() => import("@/components/CustomersView"), { ssr: false });
+const DatabaseStatsModal = dynamic(() => import("@/components/DatabaseStatsModal"), { ssr: false });
+const ActivityLogModal = dynamic(() => import("@/components/ActivityLogModal"), { ssr: false });
+const HowToUseModal = dynamic(() => import("@/components/HowToUseModal"), { ssr: false });
+const ParetoAnalysisView = dynamic(() => import("@/components/ParetoAnalysisView"), { ssr: false });
 import {
   LayoutDashboard,
   ReceiptText,
@@ -360,6 +360,7 @@ function dbRowsToFakturRecords(
     }
 
     let docAmount = 0;
+    let docTotalQty = 0;
     let isReturDoc = false;
     let hasPrekursor = false;
     let hasOOT = false;
@@ -367,6 +368,8 @@ function dbRowsToFakturRecords(
     let hasAlkes = false;
     let hasFarma = false;
     let itemSearchParts = "";
+    const extraSOs: string[] = [];
+    const extraSOSet = new Set<string>();
 
     const isOctDate = date.includes("/10/") || txDate.includes("/10/");
     const isDocNotNovSO = Boolean(docSO && !docSO.startsWith("170") && !docSO.startsWith("171"));
@@ -377,6 +380,7 @@ function dbRowsToFakturRecords(
         const it = items[idx];
         const itPrice = parseNumeric(it.total_harga);
         docAmount += itPrice;
+        docTotalQty += Number(it.qty) || 0;
         const itDesc = String(it.item_description || "");
         if (itPrice < 0 || itDesc.toUpperCase().includes("RETUR")) isReturDoc = true;
         const kat = String(it.kategori_produk || "").trim().toUpperCase();
@@ -397,6 +401,20 @@ function dbRowsToFakturRecords(
             soInvMap.set(validSO, set);
           }
           set.add(cleanInv);
+          if (!extraSOSet.has(validSO)) {
+            extraSOSet.add(validSO);
+            extraSOs.push(validSO);
+          }
+        }
+        const itRefSO = String(it.reference_order_number || "").trim();
+        if (itRefSO && itRefSO !== "-" && !extraSOSet.has(itRefSO)) {
+          extraSOSet.add(itRefSO);
+          extraSOs.push(itRefSO);
+        }
+        const itDo = String((it as any).delivery_order || (it as any).deliveryOrder || (it as any).noDo || "").trim();
+        if (itDo && itDo !== "-" && !extraSOSet.has(itDo)) {
+          extraSOSet.add(itDo);
+          extraSOs.push(itDo);
         }
         if (it.item_code && it.item_code !== "-") itemSearchParts += " " + it.item_code;
         if (itDesc && itDesc !== "-") itemSearchParts += " " + itDesc;
@@ -407,11 +425,33 @@ function dbRowsToFakturRecords(
         isReturDoc = true;
       }
       const k = String(r.kategori_produk || extra.kategori_produk || "FARMA").toUpperCase();
-      if (k === "ALKES") hasAlkes = true;
+      if (k === "PREKURSOR") hasPrekursor = true;
+      else if (k === "OOT") hasOOT = true;
+      else if (k === "CCP") hasCCP = true;
+      else if (k === "ALKES") hasAlkes = true;
       else hasFarma = true;
+
+      const preExtraSOs = (extra as any)._precomputedExtraSOs;
+      if (Array.isArray(preExtraSOs) && preExtraSOs.length > 0) {
+        for (let j = 0; j < preExtraSOs.length; j++) {
+          const validSO = String(preExtraSOs[j] || "").trim();
+          if (!validSO || validSO === "-") continue;
+          let set = soInvMap.get(validSO);
+          if (!set) {
+            set = new Set();
+            soInvMap.set(validSO, set);
+          }
+          set.add(cleanInv);
+          if (!extraSOSet.has(validSO)) {
+            extraSOSet.add(validSO);
+            extraSOs.push(validSO);
+          }
+        }
+      }
     }
 
     const dominantKat = (r.kategori_produk as string) || (extra.kategori_produk as string) || (hasAlkes ? "ALKES" : "FARMA");
+    const isItemsPending = Boolean((r as any).items_pending || extra.items_pending);
 
     const primaryRec: FakturRecord = {
       orderDate: date,
@@ -447,7 +487,10 @@ function dbRowsToFakturRecords(
     (primaryRec as any)._hasAlkes = hasAlkes;
     (primaryRec as any)._hasFarma = hasFarma;
     (primaryRec as any)._itemSearchParts = itemSearchParts;
-    (primaryRec as any)._totalItems = items.length || 1;
+    (primaryRec as any)._totalItems = items.length > 0 ? items.length : (Number((extra as any)._precomputedTotalItems) || 1);
+    (primaryRec as any)._totalQty = items.length > 0 ? docTotalQty : (Number((extra as any)._precomputedTotalQty) || 0);
+    (primaryRec as any)._extraSOs = extraSOs;
+    (primaryRec as any)._itemsPending = isItemsPending;
 
     records.push(primaryRec);
   }
@@ -473,11 +516,24 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [isArchiveReady, setIsArchiveReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [mainView, setMainView] = useState<"workspace" | "dashboard" | "returns" | "customers">("dashboard");
+  const [mainView, setMainView] = useState<"workspace" | "dashboard" | "returns" | "customers">(() => {
+    if (typeof window !== "undefined") {
+      const savedView = localStorage.getItem("faktur_active_main_view");
+      if (savedView === "workspace" || savedView === "dashboard" || savedView === "returns" || savedView === "customers") {
+        return savedView;
+      }
+    }
+    return "dashboard";
+  });
   const [hasVisitedReturns, setHasVisitedReturns] = useState(false);
   const [hasVisitedCustomers, setHasVisitedCustomers] = useState(false);
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.setItem("faktur_active_main_view", mainView);
+      } catch {}
+    }
     if (mainView === "returns") {
       setHasVisitedReturns(true);
       setShipmentNewCount(0); // reset badge saat buka tab Shipment Error
@@ -594,6 +650,39 @@ export default function Home() {
   };
 
   const isColVisible = (colId: string) => !hiddenCols.includes(colId);
+
+  const visibleColsObj = useMemo(() => ({
+    no_so: !hiddenCols.includes("no_so"),
+    no_inv: !hiddenCols.includes("no_inv"),
+    kat_produk: !hiddenCols.includes("kat_produk"),
+    jenis: !hiddenCols.includes("jenis"),
+    pelanggan: !hiddenCols.includes("pelanggan"),
+    tgl_faktur: !hiddenCols.includes("tgl_faktur"),
+    tgl_order: !hiddenCols.includes("tgl_order"),
+    kat: !hiddenCols.includes("kat"),
+    dklk: !hiddenCols.includes("dklk"),
+    checker: !hiddenCols.includes("checker"),
+    packer: !hiddenCols.includes("packer"),
+    picker: !hiddenCols.includes("picker"),
+    waktu_print: !hiddenCols.includes("waktu_print"),
+    total: !hiddenCols.includes("total"),
+  }), [hiddenCols]);
+
+  const freezeOffsetsMemo = useMemo(() => {
+    const p0 = 0;
+    const p1 = 32;
+    let curr = 80;
+    const soOffset = curr;
+    if (visibleColsObj.no_so) curr += 115;
+    const invOffset = curr;
+    if (visibleColsObj.no_inv) curr += 125;
+    const katProdukOffset = curr;
+    if (visibleColsObj.kat_produk) curr += 95;
+    const jenisOffset = curr;
+    if (visibleColsObj.jenis) curr += 85;
+    const custOffset = curr;
+    return { p0, p1, soOffset, invOffset, katProdukOffset, jenisOffset, custOffset };
+  }, [visibleColsObj]);
 
   const handleSetFreezeLevel = (lvl: "none" | "1" | "2" | "3") => {
     setFreezeColLevel(lvl);
@@ -938,7 +1027,6 @@ export default function Home() {
             setCurrentUser(u);
             currentUserRef.current = u;
             setShowLoginModal(false);
-            setMainView("dashboard");
             setIsAuthReady(true);
             return;
           }
@@ -1034,8 +1122,7 @@ export default function Home() {
     }
   };
 
-  const [selectedRowIndex, setSelectedRowIndex] = useState(0);
-  const [selectedColIdx, setSelectedColIdx] = useState(3); // Default to No Invoice column
+  const tableNavCtrlRef = useRef<FakturTableNavCtrl | null>(null);
   const [categoryOverrides, setCategoryOverrides] = useState<Record<string, "1P" | "2P" | "3P" | string>>({});
   const categoryOverridesRef = useRef<Record<string, "1P" | "2P" | "3P" | string>>({});
   const [dklkOverrides, setDklkOverrides] = useState<Record<string, "DK" | "LK" | "-">>({});
@@ -1352,6 +1439,7 @@ const handleCancelQcOrder = useCallback(async (soNum: string) => {
 
   // Real-time direct Firebase Firestore subscription (0 byte on Vercel, <100ms sync)
   useEffect(() => {
+    if (!currentUser) return;
     // 1. MBI Checkers Subscription (v4: clean bad shifted apotek names)
     if (typeof window !== "undefined") {
       try {
@@ -1552,10 +1640,11 @@ const handleCancelQcOrder = useCallback(async (soNum: string) => {
       unsubDoCheckerLiveMbi();
       unsubDoCheckerLiveMai();
     };
-  }, [fetchQcOrders]);
+  }, [currentUser, fetchQcOrders]);
 
 
   const invoiceProgressionRef = useRef<InvoiceProgression | null>(null);
+  const cachedParetoRef = useRef<Record<string, { count: number; topCustomers: ParetoCustomerItem[]; paretoCategories: ParetoCategoryItem[]; paretoProducts: ParetoProductItem[] }>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
   const isUploadingRef = useRef(false);
   const currentFakturDocsRef = useRef<FirestoreFakturDoc[]>([]);
@@ -1576,15 +1665,12 @@ const handleCancelQcOrder = useCallback(async (soNum: string) => {
   const togglePrintRef = useRef<(group: FakturGroup) => void>(() => {});
   const toggleExpandRef = useRef<(key: string) => void>(() => {});
   const lastSpaceTimeRef = useRef(0);
+  const lastArrowNavTsRef = useRef(0);
   const filterRef = useRef(filter);
 
   useEffect(() => {
     filterRef.current = filter;
   }, [filter]);
-
-  useEffect(() => {
-    selectedRowIndexRef.current = selectedRowIndex;
-  }, [selectedRowIndex]);
 
   useEffect(() => {
     selectedWarehouseRef.current = selectedWarehouse;
@@ -1607,12 +1693,9 @@ const handleCancelQcOrder = useCallback(async (soNum: string) => {
       localStorage.setItem("faktur_selected_warehouse", wh);
     }
     setPage(0);
-    setSelectedRowIndex(0);
+    selectedRowIndexRef.current = 0;
+    tableNavCtrlRef.current?.setRow(0);
   }, []);
-
-  useEffect(() => {
-    selectedColIdxRef.current = selectedColIdx;
-  }, [selectedColIdx]);
 
   useEffect(() => {
     showApotekModalRef.current = showApotekModal;
@@ -2005,9 +2088,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         ? (incomingItems.length > 0 ? incomingItems : prevItems)
         : prevItems;
 
+      const finalItemsPending = resolvedItems.length > 0 ? false : Boolean((prev as any).items_pending && (d as any).items_pending);
+
       map.set(d.id, {
         ...d,
         ...prev,
+        items_pending: finalItemsPending,
         no_sales_order: (prev.no_sales_order && prev.no_sales_order !== "-") ? prev.no_sales_order : d.no_sales_order,
         customer_name: keepPrevCust ? prev.customer_name : (prevCust && prevCust !== "-" ? prev.customer_name : d.customer_name),
         order_date: prev.order_date && prev.order_date !== "-" ? prev.order_date : d.order_date,
@@ -2018,10 +2104,11 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         extra: {
           ...d.extra,
           ...prev.extra,
+          items_pending: finalItemsPending,
           nama_pelanggan: keepPrevCust ? (prev.extra?.nama_pelanggan || prev.customer_name) : (prev.extra?.nama_pelanggan || d.extra?.nama_pelanggan),
           items: resolvedItems,
         },
-      });
+      } as FirestoreFakturDoc);
     }
   }
   return sanitizeDuplicateCompositeDocs(Array.from(map.values()));
@@ -2029,6 +2116,18 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
   const lastSyncedServerCountRef = useRef<number>(0);
   const lastSyncedServerUpdatedRef = useRef<number>(0);
+  const lastReconciledMetaRef = useRef<{ totalCount: number; maxUpdated: number } | null>(
+    typeof window !== "undefined"
+      ? (() => {
+          try {
+            const raw = localStorage.getItem("faktur_last_reconciled_meta");
+            return raw ? JSON.parse(raw) : null;
+          } catch {
+            return null;
+          }
+        })()
+      : null
+  );
   const lastProcessedUploadMsRef = useRef<number>(0);
   const lastPrintActionTimeRef = useRef<number>(0);
 
@@ -2151,12 +2250,28 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       }
 
       // 3. Centralized Parity Reconciler: when triggered by a peer signal (forceSync) and local count still lags or leads TiDB,
-      // reconcile immediately (<20KB) so every connected device converges to 100% identical counts!
+      // reconcile immediately (<20KB) so every connected device converges to 100% identical counts,
+      // while guarding against repeating identical server states in a loop when client sanitizes ghost rows!
       if (forceSync) {
         const afterLen = currentFakturDocsRef.current?.length || 0;
         const serverCheck = await checkTiDBUpdates(afterLen, clientUpdatedRef.current || 0);
-        if (serverCheck && serverCheck.totalCount !== afterLen) {
+        const alreadyReconciledSameServer = Boolean(
+          lastReconciledMetaRef.current &&
+          serverCheck &&
+          lastReconciledMetaRef.current.totalCount === serverCheck.totalCount &&
+          lastReconciledMetaRef.current.maxUpdated === serverCheck.maxUpdated
+        );
+        if (serverCheck && serverCheck.totalCount !== afterLen && !alreadyReconciledSameServer) {
           const reconciled = await reconcileMissingFromTiDB(currentFakturDocsRef.current || []);
+          lastReconciledMetaRef.current = {
+            totalCount: serverCheck.totalCount,
+            maxUpdated: serverCheck.maxUpdated,
+          };
+          if (typeof window !== "undefined") {
+            try {
+              localStorage.setItem("faktur_last_reconciled_meta", JSON.stringify(lastReconciledMetaRef.current));
+            } catch {}
+          }
           const isLengthChanged = (currentFakturDocsRef.current?.length || 0) !== afterLen;
           if ((reconciled && reconciled.length > 0) || isLengthChanged) {
             const merged = (reconciled && reconciled.length > 0)
@@ -2206,6 +2321,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
   // Background timer ONLY runs cold-start auto-recovery if initial archive load failed;
   // tab wake-up after >=2 mins hidden performs a lightweight catch-up check.
   useEffect(() => {
+    if (!currentUser) return;
     fetchQcOrders(selectedWarehouseRef.current);
 
     const lastSyncNetTickRef = { ts: Date.now() };
@@ -2216,8 +2332,8 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         isPeerSyncingRef.current = true;
         try {
           const check = await checkTiDBUpdates(0, 0);
-          const retryRes = await fetchFaktursFromTiDB(check?.maxUpdated);
-          if (retryRes && retryRes.fakturs && retryRes.fakturs.length > 0) {
+          const retryRes = (await fetchFaktursLiteFromTiDB(check?.maxUpdated)) || (await fetchFaktursFromTiDB(check?.maxUpdated));
+          if (retryRes && retryRes.fakturs && retryRes.fakturs.length > 0 && !isUploadingRef.current) {
             const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], retryRes.fakturs);
             currentFakturDocsRef.current = merged;
             clientUpdatedRef.current = retryRes.maxUpdated;
@@ -2252,23 +2368,15 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       }
     };
 
-    // Background Parity Heartbeat every 30s: keeps all laptops converged to 100% identical row counts
-    const parityHeartbeat = async () => {
-      if (isUploadingRef.current || isPeerSyncingRef.current) return;
+    // Zero Routine Polling: Only run background recovery if initial TiDB load failed.
+    // All live sync while active arrives via Firebase WebSockets + visibilitychange catch-up.
+    const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      const curCount = currentFakturDocsRef.current?.length || 0;
-      if (curCount < 1000) {
+      if (isUploadingRef.current || isPeerSyncingRef.current) return;
+      if (initialArchiveFailedRef.current) {
         recoverColdStart();
-        return;
       }
-      try {
-        const check = await checkTiDBUpdates(curCount, clientUpdatedRef.current || 0);
-        if (check && (check.totalCount > curCount || check.maxUpdated > (clientUpdatedRef.current || 0))) {
-          performPeerSync(true);
-        }
-      } catch {}
-    };
-    const interval = setInterval(parityHeartbeat, 30000);
+    }, 45000);
 
     const onVisibility = async () => {
       if (document.visibilityState !== "visible") return;
@@ -2286,8 +2394,13 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           const curUpdated = clientUpdatedRef.current || 0;
           const check = await checkTiDBUpdates(curCount, curUpdated);
           if (check) {
+            const alreadyReconciledSameServer = Boolean(
+              lastReconciledMetaRef.current &&
+              lastReconciledMetaRef.current.totalCount === check.totalCount &&
+              lastReconciledMetaRef.current.maxUpdated === check.maxUpdated
+            );
             const hasNewerTimestamp = check.maxUpdated > curUpdated && check.maxUpdated > lastSyncedServerUpdatedRef.current;
-            const hasMoreServerRows = check.totalCount > curCount;
+            const hasMoreServerRows = check.totalCount > curCount && !alreadyReconciledSameServer;
             if (hasNewerTimestamp || hasMoreServerRows) {
               lastSyncedServerCountRef.current = check.totalCount;
               lastSyncedServerUpdatedRef.current = Math.max(curUpdated, check.maxUpdated || 0);
@@ -2304,7 +2417,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [fetchQcOrders, performPeerSync]);
+  }, [currentUser, fetchQcOrders, performPeerSync]);
 
   // 1. Instant 0ms Load from Local IndexedDB Cache, then Zero-Bandwidth Smart Delta Sync
   useEffect(() => {
@@ -2315,13 +2428,23 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       let clientCount = 0;
       let clientUpdated = 0;
 
-      // Step 1: Read local IndexedDB cache INSTANTLY (0–10ms!)
+      // Step 1: Read local compact KEY_LITE IndexedDB cache INSTANTLY (< 80ms!)
       try {
-        if (typeof window !== "undefined" && localStorage.getItem("faktur_cache_schema_v") !== "tidb_clean_v5_20261125") {
+        if (typeof window !== "undefined" && localStorage.getItem("faktur_cache_schema_v") !== "tidb_lite_v6_20261202") {
           await clearLocalCachedFakturs().catch(() => {});
-          localStorage.setItem("faktur_cache_schema_v", "tidb_clean_v5_20261125");
+          localStorage.setItem("faktur_cache_schema_v", "tidb_lite_v6_20261202");
+        }
+        if (typeof window !== "undefined") {
+          try {
+            localStorage.removeItem("faktur_pareto_cache_v1_ALL");
+            localStorage.removeItem("faktur_pareto_cache_v1_MBI");
+            localStorage.removeItem("faktur_pareto_cache_v1_MAI");
+          } catch {}
         }
         const cached = await getLocalCachedFakturs();
+        if (cached?.paretoCache) {
+          cachedParetoRef.current = cached.paretoCache;
+        }
         if (cached && cached.fakturs && cached.fakturs.length > 0 && isMounted) {
           const prevLen = cached.fakturs.length;
           cached.fakturs = sanitizeDuplicateCompositeDocs(
@@ -2448,55 +2571,171 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
         if (clientCount > 0 && !isCacheIncomplete) {
           // If local IndexedDB has MORE rows than TiDB (e.g. previous upload failed to reach TiDB),
-          // automatically push those missing rows into TiDB once so all laptops converge to the exact same count!
+          // automatically push those missing rows into TiDB once per client/server state (skip repeating on reload when difference is sanitized/rejected rows).
           if (check && check.totalCount > 0 && clientCount > check.totalCount && currentFakturDocsRef.current?.length > 0) {
-            syncMissingFaktursToTiDB(currentFakturDocsRef.current)
-              .then((pushed) => {
-                if (pushed > 0) {
-                  broadcastRealtimeSignal("fakturs", deviceIdRef.current);
+            let alreadyPushedMeta = false;
+            if (typeof window !== "undefined") {
+              try {
+                const rawPush = localStorage.getItem("faktur_last_client_push_meta");
+                if (rawPush) {
+                  const p = JSON.parse(rawPush);
+                  if (p && p.clientCount === clientCount && p.totalCount === check.totalCount) {
+                    alreadyPushedMeta = true;
+                  }
                 }
-              })
-              .catch(() => {});
+              } catch {}
+            }
+            if (!alreadyPushedMeta) {
+              if (typeof window !== "undefined") {
+                try {
+                  localStorage.setItem("faktur_last_client_push_meta", JSON.stringify({ clientCount, totalCount: check.totalCount }));
+                } catch {}
+              }
+              syncMissingFaktursToTiDB(currentFakturDocsRef.current)
+                .then((pushed) => {
+                  if (pushed > 0) {
+                    broadcastRealtimeSignal("fakturs", deviceIdRef.current);
+                  }
+                })
+                .catch(() => {});
+            }
           }
-          // If `/api/tidb?action=check` already confirms local cache is 100% up-to-date, skip delta call!
-          if (check && check.upToDate && clientCount >= check.totalCount) {
+          const alreadyReconciledInit = Boolean(
+            lastReconciledMetaRef.current &&
+            check &&
+            lastReconciledMetaRef.current.totalCount === check.totalCount &&
+            lastReconciledMetaRef.current.maxUpdated === check.maxUpdated
+          );
+          const scheduleStage2ItemsHydration = (versionTag?: number | string) => {
+            const pendingDocs = (currentFakturDocsRef.current || []).filter(
+              (f) => Boolean((f as any).items_pending || (f.extra as any)?.items_pending)
+            );
+            if (pendingDocs.length === 0) return;
+
+            setTimeout(async () => {
+              if (!isMounted || isUploadingRef.current) return;
+              try {
+                // First try zero-network hydration from local IndexedDB KEY_ITEMS (~60ms!)
+                const localItemsMap = await getLocalCachedItemsMap();
+                if (!isMounted || isUploadingRef.current) return;
+
+                if (localItemsMap && Object.keys(localItemsMap).length >= 500) {
+                  let hits = 0;
+                  const docs = currentFakturDocsRef.current || [];
+                  const hydratedDocs = docs.map((d) => {
+                    if (!((d as any).items_pending || (d.extra as any)?.items_pending)) return d;
+                    const k = getAuthoritativeDocKey(d) || String((d as any).id || "");
+                    const items = k ? localItemsMap[k] : undefined;
+                    if (!items || items.length === 0) return d;
+                    hits++;
+                    return {
+                      ...d,
+                      items_pending: false,
+                      extra: { ...(d.extra || {}), items_pending: false, items },
+                    } as unknown as FirestoreFakturDoc;
+                  });
+                  if (hits > 0) {
+                    currentFakturDocsRef.current = hydratedDocs;
+                    const { records: fullRecs } = dbRowsToFakturRecords(
+                      hydratedDocs as unknown as Array<Record<string, unknown>>,
+                      productOverridesRef.current,
+                      printedInvoicesRef.current,
+                      categoryOverridesRef.current
+                    );
+                    setRecords(fullRecs);
+                  }
+                  return;
+                }
+
+                // Fallback: background TiDB cursor fetch to cache full items locally once
+                await new Promise((r) => setTimeout(r, 1200));
+                if (!isMounted || isUploadingRef.current) return;
+                const fullRes = await fetchFaktursFromTiDB(versionTag);
+                if (!isMounted || isUploadingRef.current || !fullRes || !fullRes.fakturs || fullRes.fakturs.length === 0) return;
+                const hydratedMerged = mergeKumulatifDocs(currentFakturDocsRef.current || [], fullRes.fakturs);
+                currentFakturDocsRef.current = hydratedMerged;
+                clientUpdatedRef.current = Math.max(clientUpdatedRef.current || 0, fullRes.maxUpdated || 0);
+                const { records: fullRecs, printedSet: fullPSet, printedAtMap: fullPAt, printedByMap: fullPBy } = dbRowsToFakturRecords(
+                  hydratedMerged as unknown as Array<Record<string, unknown>>,
+                  productOverridesRef.current,
+                  printedInvoicesRef.current,
+                  categoryOverridesRef.current
+                );
+                const mergedPrinted = new Set([...Array.from(printedInvoicesRef.current || []), ...Array.from(fullPSet)]);
+                const mergedAt = { ...(printedAtMapRef.current || {}), ...fullPAt };
+                const mergedBy = { ...(printedByMapRef.current || {}), ...fullPBy };
+                setRecords(fullRecs);
+                setPrintedInvoices(mergedPrinted);
+                printedInvoicesRef.current = mergedPrinted;
+                setPrintedAtMap(mergedAt);
+                printedAtMapRef.current = mergedAt;
+                setPrintedByMap(mergedBy);
+                printedByMapRef.current = mergedBy;
+                await setLocalCachedFakturs(
+                  hydratedMerged,
+                  clientUpdatedRef.current,
+                  {
+                    printedKeys: Array.from(mergedPrinted),
+                    printedAtMap: mergedAt,
+                    printedByMap: mergedBy,
+                  },
+                  true
+                );
+              } catch {}
+            }, 250);
+          };
+
+          // If `/api/tidb?action=check` already confirms local cache is up-to-date (or only differs by already-sanitized ghost rows), skip delta/reconcile!
+          if (check && check.upToDate && (clientCount >= check.totalCount || (alreadyReconciledInit && clientCount >= check.totalCount - 50))) {
             if (isMounted) setLoading(false);
+            scheduleStage2ItemsHydration(check?.maxUpdated);
             return;
           }
-          // Client already has local IndexedDB cache: fetch lightweight delta ONLY (< 15KB)
-          const deltaDocs = await fetchTiDBDelta(clientUpdated || 0);
-          if (!isMounted) return;
-          if (deltaDocs && deltaDocs.length > 0) {
-            const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], deltaDocs);
-            currentFakturDocsRef.current = merged;
-            const newMaxUpdated = Math.max((deltaDocs as any).maxUpdated || 0, clientUpdated || 0);
-            clientUpdatedRef.current = newMaxUpdated;
-            const { records: recs, printedSet: docPrintedSet, printedAtMap: docPrintedAtMap, printedByMap: docPrintedByMap } = dbRowsToFakturRecords(
-              merged as unknown as Array<Record<string, unknown>>,
-              productOverridesRef.current,
-              printedInvoicesRef.current,
-              categoryOverridesRef.current
-            );
-            const nextPrinted = new Set([...Array.from(printedInvoicesRef.current || []), ...Array.from(docPrintedSet)]);
-            const nextAtMap = { ...(printedAtMapRef.current || {}), ...docPrintedAtMap };
-            const nextByMap = { ...(printedByMapRef.current || {}), ...docPrintedByMap };
-            setRecords(recs);
-            setPrintedInvoices(nextPrinted);
-            printedInvoicesRef.current = nextPrinted;
-            setPrintedAtMap(nextAtMap);
-            printedAtMapRef.current = nextAtMap;
-            setPrintedByMap(nextByMap);
-            printedByMapRef.current = nextByMap;
-            setLocalCachedFakturs(merged, newMaxUpdated, {
-              printedKeys: Array.from(nextPrinted),
-              printedAtMap: nextAtMap,
-              printedByMap: nextByMap,
-            });
+          // Client already has local IndexedDB cache: fetch lightweight delta ONLY when server has newer updates
+          if (!check || !check.upToDate || clientUpdated < check.maxUpdated) {
+            const deltaDocs = await fetchTiDBDelta(clientUpdated || 0);
+            if (!isMounted || isUploadingRef.current) return;
+            if (deltaDocs && deltaDocs.length > 0) {
+              const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], deltaDocs);
+              currentFakturDocsRef.current = merged;
+              const newMaxUpdated = Math.max((deltaDocs as any).maxUpdated || 0, clientUpdated || 0);
+              clientUpdatedRef.current = newMaxUpdated;
+              const { records: recs, printedSet: docPrintedSet, printedAtMap: docPrintedAtMap, printedByMap: docPrintedByMap } = dbRowsToFakturRecords(
+                merged as unknown as Array<Record<string, unknown>>,
+                productOverridesRef.current,
+                printedInvoicesRef.current,
+                categoryOverridesRef.current
+              );
+              const nextPrinted = new Set([...Array.from(printedInvoicesRef.current || []), ...Array.from(docPrintedSet)]);
+              const nextAtMap = { ...(printedAtMapRef.current || {}), ...docPrintedAtMap };
+              const nextByMap = { ...(printedByMapRef.current || {}), ...docPrintedByMap };
+              setRecords(recs);
+              setPrintedInvoices(nextPrinted);
+              printedInvoicesRef.current = nextPrinted;
+              setPrintedAtMap(nextAtMap);
+              printedAtMapRef.current = nextAtMap;
+              setPrintedByMap(nextByMap);
+              printedByMapRef.current = nextByMap;
+              setLocalCachedFakturs(merged, newMaxUpdated, {
+                printedKeys: Array.from(nextPrinted),
+                printedAtMap: nextAtMap,
+                printedByMap: nextByMap,
+              });
+            }
           }
           let currentLen = currentFakturDocsRef.current?.length || 0;
-          if (check && check.totalCount > 0 && currentLen < check.totalCount) {
+          if (check && check.totalCount > 0 && currentLen < check.totalCount && !(alreadyReconciledInit && currentLen >= check.totalCount - 50)) {
             const reconciled = await reconcileMissingFromTiDB(currentFakturDocsRef.current || []);
-            if (!isMounted) return;
+            if (!isMounted || isUploadingRef.current) return;
+            lastReconciledMetaRef.current = {
+              totalCount: check.totalCount,
+              maxUpdated: check.maxUpdated,
+            };
+            if (typeof window !== "undefined") {
+              try {
+                localStorage.setItem("faktur_last_reconciled_meta", JSON.stringify(lastReconciledMetaRef.current));
+              } catch {}
+            }
             if (reconciled && reconciled.length > 0) {
               const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], reconciled);
               currentFakturDocsRef.current = merged;
@@ -2527,49 +2766,66 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           const stillMissingRows = Boolean(check && check.totalCount > 0 && currentLen < (check.totalCount - 500));
           if (!stillMissingRows) {
             if (isMounted) setLoading(false);
+            scheduleStage2ItemsHydration(check?.maxUpdated);
             return;
           }
         }
 
-        // Cold start (completely 0 local docs or large desync): fetch archive once with progressive hydration
+        // Cold start (completely 0 local docs or large desync):
+        // Stage 1 (~1s): Fetch lightweight headers + unprinted items via lite_snapshot immediately, with progressive hydration fallback
+        const liteResult = await fetchFaktursLiteFromTiDB(check?.maxUpdated);
         let lastProgressTick = 0;
-        const result = await fetchFaktursFromTiDB(check?.maxUpdated, (partialDocs, total) => {
-          if (!isMounted) return;
-          const now = Date.now();
-          if (now - lastProgressTick > 500 || partialDocs.length >= total) {
-            lastProgressTick = now;
-            const { records: recs, printedSet: docPrintedSet, printedAtMap: docPrintedAtMap, printedByMap: docPrintedByMap } = dbRowsToFakturRecords(
-              partialDocs as unknown as Array<Record<string, unknown>>,
-              productOverridesRef.current,
-              printedInvoicesRef.current,
-              categoryOverridesRef.current
-            );
-            const nextPrinted = new Set([...Array.from(printedInvoicesRef.current || []), ...Array.from(docPrintedSet)]);
-            const nextAtMap = { ...(printedAtMapRef.current || {}), ...docPrintedAtMap };
-            const nextByMap = { ...(printedByMapRef.current || {}), ...docPrintedByMap };
-            setRecords(recs);
-            setPrintedInvoices(nextPrinted);
-            printedInvoicesRef.current = nextPrinted;
-            setPrintedAtMap(nextAtMap);
-            printedAtMapRef.current = nextAtMap;
-            setPrintedByMap(nextByMap);
-            printedByMapRef.current = nextByMap;
-            setIsArchiveReady(true);
-            setLoading(false); // Instantly unblocks the UI in < 1s!
-          }
-        });
+        const initialArchiveResult =
+          liteResult ||
+          (await fetchFaktursFromTiDB(check?.maxUpdated, (partialDocs, total) => {
+            if (!isMounted || isUploadingRef.current) return;
+            const now = Date.now();
+            if (now - lastProgressTick > 500 || partialDocs.length >= total) {
+              lastProgressTick = now;
+              const { records: recs, printedSet: docPrintedSet, printedAtMap: docPrintedAtMap, printedByMap: docPrintedByMap } = dbRowsToFakturRecords(
+                partialDocs as unknown as Array<Record<string, unknown>>,
+                productOverridesRef.current,
+                printedInvoicesRef.current,
+                categoryOverridesRef.current
+              );
+              const nextPrinted = new Set([...Array.from(printedInvoicesRef.current || []), ...Array.from(docPrintedSet)]);
+              const nextAtMap = { ...(printedAtMapRef.current || {}), ...docPrintedAtMap };
+              const nextByMap = { ...(printedByMapRef.current || {}), ...docPrintedByMap };
+              setRecords(recs);
+              setPrintedInvoices(nextPrinted);
+              printedInvoicesRef.current = nextPrinted;
+              setPrintedAtMap(nextAtMap);
+              printedAtMapRef.current = nextAtMap;
+              setPrintedByMap(nextByMap);
+              printedByMapRef.current = nextByMap;
+              setIsArchiveReady(true);
+              setLoading(false);
+            }
+          }));
         if (!isMounted) return;
-        if (!result) {
+        if (!initialArchiveResult) {
           initialArchiveFailedRef.current = true;
-          if (isMounted) setLoading(false);
+          if (isMounted && !isUploadingRef.current) setLoading(false);
           showToast("⚠️ Gagal memuat arsip lengkap dari TiDB. Mencoba sinkronisasi ulang otomatis...");
         }
-        if (result && result.fakturs && result.fakturs.length > 0) {
+        if (initialArchiveResult && initialArchiveResult.fakturs && initialArchiveResult.fakturs.length > 0) {
+          if (isUploadingRef.current) return;
           initialArchiveFailedRef.current = false;
           setIsArchiveReady(true);
-          const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], result.fakturs);
+          const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], initialArchiveResult.fakturs);
           currentFakturDocsRef.current = merged;
-          clientUpdatedRef.current = result.maxUpdated;
+          clientUpdatedRef.current = initialArchiveResult.maxUpdated;
+          if (check) {
+            lastReconciledMetaRef.current = {
+              totalCount: check.totalCount,
+              maxUpdated: check.maxUpdated,
+            };
+            if (typeof window !== "undefined") {
+              try {
+                localStorage.setItem("faktur_last_reconciled_meta", JSON.stringify(lastReconciledMetaRef.current));
+              } catch {}
+            }
+          }
           const { records: recs, printedSet: docPrintedSet, printedAtMap: docPrintedAtMap, printedByMap: docPrintedByMap } = dbRowsToFakturRecords(
             merged as unknown as Array<Record<string, unknown>>,
             productOverridesRef.current,
@@ -2587,7 +2843,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           setPrintedByMap(nextByMap);
           printedByMapRef.current = nextByMap;
           setLoading(false);
-          setLocalCachedFakturs(merged, result.maxUpdated, {
+          setLocalCachedFakturs(merged, initialArchiveResult.maxUpdated, {
             printedKeys: Array.from(nextPrinted),
             printedAtMap: nextAtMap,
             printedByMap: nextByMap,
@@ -2600,6 +2856,46 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                 }
               })
               .catch(() => {});
+          }
+
+          // Stage 2 (Non-blocking background): Quietly hydrate full items_json for Pareto & historical expands
+          if (liteResult) {
+            setTimeout(async () => {
+              if (!isMounted || isUploadingRef.current) return;
+              try {
+                const fullRes = await fetchFaktursFromTiDB(check?.maxUpdated);
+                if (!isMounted || isUploadingRef.current || !fullRes || !fullRes.fakturs || fullRes.fakturs.length === 0) return;
+                const hydratedMerged = mergeKumulatifDocs(currentFakturDocsRef.current || [], fullRes.fakturs);
+                currentFakturDocsRef.current = hydratedMerged;
+                clientUpdatedRef.current = Math.max(clientUpdatedRef.current || 0, fullRes.maxUpdated || 0);
+                const { records: fullRecs, printedSet: fullPSet, printedAtMap: fullPAt, printedByMap: fullPBy } = dbRowsToFakturRecords(
+                  hydratedMerged as unknown as Array<Record<string, unknown>>,
+                  productOverridesRef.current,
+                  printedInvoicesRef.current,
+                  categoryOverridesRef.current
+                );
+                const mergedPrinted = new Set([...Array.from(printedInvoicesRef.current || []), ...Array.from(fullPSet)]);
+                const mergedAt = { ...(printedAtMapRef.current || {}), ...fullPAt };
+                const mergedBy = { ...(printedByMapRef.current || {}), ...fullPBy };
+                setRecords(fullRecs);
+                setPrintedInvoices(mergedPrinted);
+                printedInvoicesRef.current = mergedPrinted;
+                setPrintedAtMap(mergedAt);
+                printedAtMapRef.current = mergedAt;
+                setPrintedByMap(mergedBy);
+                printedByMapRef.current = mergedBy;
+                await setLocalCachedFakturs(
+                  hydratedMerged,
+                  clientUpdatedRef.current,
+                  {
+                    printedKeys: Array.from(mergedPrinted),
+                    printedAtMap: mergedAt,
+                    printedByMap: mergedBy,
+                  },
+                  true
+                );
+              } catch {}
+            }, 1500);
           }
         }
       } catch (err) {
@@ -3114,7 +3410,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             printedAtMap: unifiedAtMap,
             printedByMap: unifiedByMap,
           });
-          showToast(`✓ Berhasil menyinkronkan ${reconciled ? reconciled.length : 0} faktur yang tertinggal (${curLen.toLocaleString("id-ID")} total).`);
+          const syncedCount = reconciled?.length || 0;
+          showToast(
+            syncedCount > 0
+              ? `✓ Berhasil menyinkronkan ${syncedCount} faktur yang tertinggal (${curLen.toLocaleString("id-ID")} total).`
+              : `✓ Data berhasil dirapikan (${curLen.toLocaleString("id-ID")} faktur sinkron).`
+          );
         } else {
           showToast(`✓ Data sudah paling baru (${curLen.toLocaleString("id-ID")} faktur sinkron).`);
         }
@@ -3268,13 +3569,54 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
     [showToast]
   );
 
+  const fetchingSingleKeyRef = useRef<Set<string>>(new Set());
   const toggleExpand = useCallback((key: string) => {
+    let shouldHydrate = false;
     setExpandedInvoices((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+        shouldHydrate = true;
+      }
       return next;
     });
+
+    if (shouldHydrate && !key.startsWith("QC-") && !fetchingSingleKeyRef.current.has(key)) {
+      const curDocs = currentFakturDocsRef.current || [];
+      const targetDoc = curDocs.find((d) => getAuthoritativeDocKey(d) === key || d.id === key) as any;
+      if (targetDoc && targetDoc.items_pending && (!targetDoc.extra?.items || targetDoc.extra.items.length === 0)) {
+        fetchingSingleKeyRef.current.add(key);
+        fetchSingleFakturByKey(key)
+          .then((freshDoc) => {
+            if (!freshDoc) return;
+            const list = [...(currentFakturDocsRef.current || [])];
+            const idx = list.findIndex((d) => getAuthoritativeDocKey(d) === key || d.id === key);
+            if (idx >= 0) {
+              const mergedSingle = mergeKumulatifDocs([list[idx]], [freshDoc]);
+              if (mergedSingle.length > 0) {
+                const updatedDoc = mergedSingle[0];
+                delete (updatedDoc as any).items_pending;
+                if (updatedDoc.extra) delete (updatedDoc.extra as any).items_pending;
+                list[idx] = updatedDoc;
+                currentFakturDocsRef.current = list;
+                const { records: recs } = dbRowsToFakturRecords(
+                  list as unknown as Array<Record<string, unknown>>,
+                  productOverridesRef.current,
+                  printedInvoicesRef.current,
+                  categoryOverridesRef.current
+                );
+                setRecords(recs);
+              }
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            fetchingSingleKeyRef.current.delete(key);
+          });
+      }
+    }
   }, []);
 
   // 1. Base invoice groups (Depends ONLY on records and productOverrides)
@@ -3342,6 +3684,15 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       const itemSearch = (rec as any)._itemSearchParts || "";
       g.searchStr = `${g.so} ${g.invoiceNumber} ${g.customerName} ${g.transactionDate || ""} ${g.orderDate} ${g.kategori} ${g.kategoriProduk} ${g.isRetur ? "retur" : ""}${itemSearch}`.toLowerCase();
       g.invNum = parseInvNum(g.invoiceNumber);
+
+      // Attach scalar print/item metadata without triggering lazy items getter!
+      (g as any)._docStatusCetak = Boolean(rec.status_cetak);
+      (g as any)._docPrintedAt = rec.printed_at || null;
+      (g as any)._docPrintedBy = rec.printed_by || null;
+      (g as any)._rawItems = rawItems;
+      (g as any)._totalQty = (rec as any)._totalQty || 0;
+      (g as any)._extraSOs = (rec as any)._extraSOs || [];
+      (g as any)._itemsPending = Boolean((rec as any)._itemsPending);
 
       let _lazyItems: FakturRecord[] | null = null;
       Object.defineProperty(g, "items", {
@@ -3426,22 +3777,21 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
     const hasDkLkOverrides = Object.keys(dklkOverrides).length > 0;
 
     return baseGroups.map((g) => {
-      const docPAt = (g as any).docPrintedAt || null;
-      const docPBy = (g as any).docPrintedBy || null;
-      const docStatusCetak = Boolean((g as any).docStatusCetak);
-
+      const docStatus = Boolean((g as any)._docStatusCetak);
+      const docPAt = (g as any)._docPrintedAt || null;
+      const docPBy = (g as any)._docPrintedBy || null;
       const candidatePAt = printedAtMap[g.key] || g.printedAt || docPAt || null;
-      const candidatePBy = printedByMap[g.key] || g.printedBy || docPBy || ((printedInvoices.has(g.key) || docStatusCetak) ? "Admin (Legacy)" : null);
+      const candidatePBy = printedByMap[g.key] || g.printedBy || docPBy || ((printedInvoices.has(g.key) || docStatus) ? "Admin (Legacy)" : null);
 
       // STRICT MANDAT USER & VALIDASI 3 DIMENSI (LOCKED_RULES.md Butir 8):
       // Status cetak HANYA sah jika:
-      // 1. Terdaftar di printedInvoices ATAU docStatusCetak
+      // 1. Terdaftar di printedInvoices ATAU _docStatusCetak
       // 2. Bukan stempel cetak lampau (!isStale) berdasarkan orderDate / transactionDate
       // 3. Memiliki tanda tangan user fisik sah (hasValidUser: bukan null / '-' / kosong)
       const isStale = isStalePrintTimestamp(candidatePAt, g.orderDate || g.transactionDate);
       const hasValidUser = Boolean(candidatePBy && String(candidatePBy).trim() !== "" && String(candidatePBy).trim() !== "-");
 
-      const isPrinted = !isStale && hasValidUser && (printedInvoices.has(g.key) || docStatusCetak);
+      const isPrinted = !isStale && hasValidUser && (printedInvoices.has(g.key) || docStatus);
       const pAt = isPrinted ? candidatePAt : null;
       let kat = g.kategori;
       let dklk = g.dklk;
@@ -3472,7 +3822,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         return g;
       }
 
-      return {
+      const nextGroup: FakturGroup = {
         ...g,
         kategori: kat,
         dklk,
@@ -3481,6 +3831,10 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         printedBy: pBy,
         printTimeMs: pAt ? getCachedDateMs(pAt) : 0,
       };
+      // Preserve lazy `items` getter so expanding or exporting never loses items or triggers eager build
+      const desc = Object.getOwnPropertyDescriptor(g, "items");
+      if (desc) Object.defineProperty(nextGroup, "items", desc);
+      return nextGroup;
     });
   }, [baseGroups, printedInvoices, printedAtMap, printedByMap, categoryOverrides, dklkOverrides]);
 
@@ -3517,7 +3871,205 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
     };
   }, [grouped, selectedWarehouse]);
 
-  // 5B. Dashboard Stats (HANYA untuk Halaman Dashboard - Mengikuti rentang tanggal Dashboard & Pemisahan MBI / MAI)
+  // 5B-1. Heavy Pareto & Customer Volume Aggregation (Depends ONLY on baseGroups & active warehouse filter; decoupled from printedInvoices!)
+  const dashboardPareto = useMemo(() => {
+    if (mainView !== "dashboard") {
+      return {
+        topCustomers: [] as ParetoCustomerItem[],
+        paretoCategories: [] as ParetoCategoryItem[],
+        paretoProducts: [] as ParetoProductItem[],
+      };
+    }
+    const filterStartMs = dashboardStartDate ? parseDateMs(dashboardStartDate) : 0;
+    const effectiveEndStr = dashboardEndDate || dashboardStartDate;
+    const filterEndMs = effectiveEndStr ? parseDateMs(effectiveEndStr) + (24 * 60 * 60 * 1000 - 1) : 0;
+
+    let pendingItemsRows = 0;
+    if (baseGroups.length > 0) {
+      for (let i = 0; i < baseGroups.length; i++) {
+        if ((baseGroups[i] as any)._itemsPending) pendingItemsRows++;
+      }
+      if (!dashboardStartDate && !dashboardEndDate && pendingItemsRows > baseGroups.length * 0.25) {
+        const cachedP = cachedParetoRef.current?.[dashboardWarehouseFilter];
+        if (cachedP && Array.isArray(cachedP.paretoCategories) && Math.abs((cachedP.count || 0) - baseGroups.length) <= 100) {
+          return {
+            topCustomers: cachedP.topCustomers || [],
+            paretoCategories: cachedP.paretoCategories || [],
+            paretoProducts: cachedP.paretoProducts || [],
+          };
+        }
+      }
+    }
+
+    const custMap = new Map<string, {
+      count: number;
+      totalQty: number;
+      products: Map<string, { code: string; name: string; qty: number; uom: string }>;
+    }>();
+    const categoryMap = new Map<string, { totalQty: number; orderCount: number; custQtyMap: Map<string, number> }>();
+    const productMap = new Map<string, { code: string; name: string; category: string; totalQty: number; orderCount: number; custQtyMap: Map<string, number> }>();
+
+    for (let i = 0; i < baseGroups.length; i++) {
+      const g = baseGroups[i];
+      const wh = g.entity || "MBI";
+      if (dashboardWarehouseFilter !== "ALL" && wh !== dashboardWarehouseFilter) continue;
+
+      const d = dashboardDateBasis === "tx" ? (g.transactionDate || g.orderDate) : (g.orderDate || g.transactionDate);
+      const dMs = d && d !== "-" ? getCachedDateMs(d) : 0;
+      if (filterStartMs > 0 && dMs < filterStartMs) continue;
+      if (filterEndMs > 0 && dMs > filterEndMs) continue;
+
+      const cName = g.customerName || "Tanpa Nama";
+      const existing = custMap.get(cName) || {
+        count: 0,
+        totalQty: 0,
+        products: new Map<string, { code: string; name: string; qty: number; uom: string }>(),
+      };
+      existing.count += 1;
+
+      const rawItems = (g as any)._rawItems as Array<Record<string, unknown>> | undefined;
+      if (rawItems && rawItems.length > 0) {
+        for (let j = 0; j < rawItems.length; j++) {
+          const it = rawItems[j];
+          const rawQty = typeof it.qty === "number" ? it.qty : parseFloat(String(it.qty || "1").replace(/,/g, "")) || 1;
+          const rawUom = String(it.uom || (it as any).satuan || "BOX").toUpperCase().trim() || "BOX";
+          const cat = String(it.kategori_produk || g.kategoriProduk || "FARMA").toUpperCase().trim() || "FARMA";
+
+          let cData = categoryMap.get(cat);
+          if (!cData) {
+            cData = { totalQty: 0, orderCount: 0, custQtyMap: new Map() };
+            categoryMap.set(cat, cData);
+          }
+          cData.totalQty += rawQty;
+          cData.orderCount += 1;
+          cData.custQtyMap.set(cName, (cData.custQtyMap.get(cName) || 0) + rawQty);
+
+          const pCode = String(it.item_code || "-").trim();
+          const pName = String(it.item_description || it.item_code || "Tanpa Nama Produk").trim();
+          const pKey = pCode !== "-" ? pCode : pName;
+          let pData = productMap.get(pKey);
+          if (!pData) {
+            pData = { code: pCode, name: pName, category: cat, totalQty: 0, orderCount: 0, custQtyMap: new Map() };
+            productMap.set(pKey, pData);
+          }
+          pData.totalQty += rawQty;
+          pData.orderCount += 1;
+          pData.custQtyMap.set(cName, (pData.custQtyMap.get(cName) || 0) + rawQty);
+
+          let custProd = existing.products.get(pKey);
+          if (!custProd) {
+            custProd = { code: pCode, name: pName, qty: 0, uom: rawUom };
+            existing.products.set(pKey, custProd);
+          }
+          custProd.qty += rawQty;
+          if (rawUom && rawUom !== "BOX" && custProd.uom === "BOX") {
+            custProd.uom = rawUom;
+          }
+
+          existing.totalQty += rawQty;
+        }
+      } else {
+        const cat = (g.kategoriProduk || "FARMA").toUpperCase().trim() || "FARMA";
+        let cData = categoryMap.get(cat);
+        if (!cData) {
+          cData = { totalQty: 0, orderCount: 0, custQtyMap: new Map() };
+          categoryMap.set(cat, cData);
+        }
+        cData.totalQty += 1;
+        cData.orderCount += 1;
+        cData.custQtyMap.set(cName, (cData.custQtyMap.get(cName) || 0) + 1);
+        existing.totalQty += 1;
+      }
+      custMap.set(cName, existing);
+    }
+
+    const allCategories = Array.from(categoryMap.entries()).map(([cat, data]) => {
+      const topCustomers = Array.from(data.custQtyMap.entries())
+        .map(([name, qty]) => ({ name, qty }))
+        .sort((x, y) => y.qty - x.qty)
+        .slice(0, 3);
+      return {
+        category: cat,
+        totalQty: data.totalQty,
+        orderCount: data.orderCount,
+        topCustomers,
+      };
+    }).sort((x, y) => y.totalQty - x.totalQty);
+
+    const totalCategoryQty = allCategories.reduce((acc, c) => acc + c.totalQty, 0);
+    let runningCatQty = 0;
+    const paretoCategories: ParetoCategoryItem[] = allCategories.map((c) => {
+      runningCatQty += c.totalQty;
+      const pct = totalCategoryQty > 0 ? (c.totalQty / totalCategoryQty) * 100 : 0;
+      const cumPct = totalCategoryQty > 0 ? (runningCatQty / totalCategoryQty) * 100 : 0;
+      let paretoClass: "A" | "B" | "C" = "C";
+      if (cumPct <= 80 || (cumPct - pct < 80)) paretoClass = "A";
+      else if (cumPct <= 95 || (cumPct - pct < 95)) paretoClass = "B";
+      return { ...c, pct, cumPct, paretoClass };
+    });
+
+    const allProducts = Array.from(productMap.values()).map((p) => {
+      const topCustomers = Array.from(p.custQtyMap.entries())
+        .map(([name, qty]) => ({ name, qty }))
+        .sort((x, y) => y.qty - x.qty)
+        .slice(0, 3);
+      return {
+        code: p.code,
+        name: p.name,
+        category: p.category,
+        totalQty: p.totalQty,
+        orderCount: p.orderCount,
+        topCustomers,
+      };
+    }).sort((x, y) => y.totalQty - x.totalQty);
+
+    const totalProductQty = allProducts.reduce((acc, p) => acc + p.totalQty, 0);
+    let runningProdQty = 0;
+    const paretoProducts: ParetoProductItem[] = allProducts.slice(0, 50).map((p) => {
+      runningProdQty += p.totalQty;
+      const pct = totalProductQty > 0 ? (p.totalQty / totalProductQty) * 100 : 0;
+      const cumPct = totalProductQty > 0 ? (runningProdQty / totalProductQty) * 100 : 0;
+      let paretoClass: "A" | "B" | "C" = "C";
+      if (cumPct <= 80 || (cumPct - pct < 80)) paretoClass = "A";
+      else if (cumPct <= 95 || (cumPct - pct < 95)) paretoClass = "B";
+      return { ...p, pct, cumPct, paretoClass };
+    });
+
+    const topCustomers: ParetoCustomerItem[] = Array.from(custMap.entries())
+      .map(([name, data]) => {
+        const topProducts = Array.from(data.products.values())
+          .sort((a, b) => b.qty - a.qty)
+          .slice(0, 6);
+        return {
+          name,
+          count: data.count,
+          totalQty: data.totalQty || data.count,
+          topProducts,
+        };
+      })
+      .sort((a, b) => (b.totalQty || 0) - (a.totalQty || 0))
+      .slice(0, 15);
+
+    if (
+      !dashboardStartDate &&
+      !dashboardEndDate &&
+      baseGroups.length > 0 &&
+      pendingItemsRows <= baseGroups.length * 0.25
+    ) {
+      const pEntry = {
+        count: baseGroups.length,
+        topCustomers,
+        paretoCategories,
+        paretoProducts,
+      };
+      cachedParetoRef.current[dashboardWarehouseFilter] = pEntry;
+      setLocalCachedParetoEntry(dashboardWarehouseFilter, pEntry);
+    }
+
+    return { topCustomers, paretoCategories, paretoProducts };
+  }, [mainView, baseGroups, dashboardDateBasis, dashboardStartDate, dashboardEndDate, dashboardWarehouseFilter]);
+
+  // 5B-2. Fast Header-Only Dashboard Stats (Reacts instantaneously to print changes without item loops)
   const dashboardStats = useMemo(() => {
     if (mainView !== "dashboard") {
       const emptySub = {
@@ -3561,14 +4113,6 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       katCounts: { "1P": 0, "2P": 0, "3P": 0, "DK": 0, "LK": 0 } as Record<string, number>,
       jenisCounts: { DOO: 0, ORA: 0 } as Record<"DOO" | "ORA", number>,
       prodCounts: { PREKURSOR: 0, OOT: 0, CCP: 0, ALKES: 0, FARMA: 0 } as Record<string, number>,
-      custMap: new Map<string, {
-        count: number;
-        totalRp: number;
-        totalQty: number;
-        products: Map<string, { code: string; name: string; qty: number; uom: string }>;
-      }>(),
-      categoryMap: new Map<string, { totalQty: number; orderCount: number; custQtyMap: Map<string, number> }>(),
-      productMap: new Map<string, { code: string; name: string; category: string; totalQty: number; orderCount: number; custQtyMap: Map<string, number> }>(),
     });
 
     const mbiBucket = createBucket();
@@ -3594,76 +4138,6 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       if (pKat in b.prodCounts) b.prodCounts[pKat]++;
       else b.prodCounts.FARMA++;
 
-      const cName = g.customerName || "Tanpa Nama";
-      const existing = b.custMap.get(cName) || {
-        count: 0,
-        totalRp: 0,
-        totalQty: 0,
-        products: new Map<string, { code: string; name: string; qty: number; uom: string }>(),
-      };
-      existing.count += 1;
-      existing.totalRp += (g.totalHarga || 0);
-
-      // Detailed Category & Product aggregation for Pareto analysis (Quantity-driven)
-      const rawItems = (g as any)._rawItems as Array<Record<string, unknown>> | undefined;
-      if (rawItems && rawItems.length > 0) {
-        for (let j = 0; j < rawItems.length; j++) {
-          const it = rawItems[j];
-          const rawQty = typeof it.qty === "number" ? it.qty : parseFloat(String(it.qty).replace(/,/g, "")) || 1;
-          const rawUom = String(it.uom || (it as any).satuan || "BOX").toUpperCase().trim() || "BOX";
-          const cat = String(it.kategori_produk || g.kategoriProduk || "FARMA").toUpperCase().trim() || "FARMA";
-
-          // Category Map
-          let cData = b.categoryMap.get(cat);
-          if (!cData) {
-            cData = { totalQty: 0, orderCount: 0, custQtyMap: new Map() };
-            b.categoryMap.set(cat, cData);
-          }
-          cData.totalQty += rawQty;
-          cData.orderCount += 1;
-          cData.custQtyMap.set(cName, (cData.custQtyMap.get(cName) || 0) + rawQty);
-
-          // Product Map
-          const pCode = String(it.item_code || "-").trim();
-          const pName = String(it.item_description || it.item_code || "Tanpa Nama Produk").trim();
-          const pKey = pCode !== "-" ? pCode : pName;
-          let pData = b.productMap.get(pKey);
-          if (!pData) {
-            pData = { code: pCode, name: pName, category: cat, totalQty: 0, orderCount: 0, custQtyMap: new Map() };
-            b.productMap.set(pKey, pData);
-          }
-          pData.totalQty += rawQty;
-          pData.orderCount += 1;
-          pData.custQtyMap.set(cName, (pData.custQtyMap.get(cName) || 0) + rawQty);
-
-          // Customer-specific ordered products
-          let custProd = existing.products.get(pKey);
-          if (!custProd) {
-            custProd = { code: pCode, name: pName, qty: 0, uom: rawUom };
-            existing.products.set(pKey, custProd);
-          }
-          custProd.qty += rawQty;
-          if (rawUom && rawUom !== "BOX" && custProd.uom === "BOX") {
-            custProd.uom = rawUom;
-          }
-
-          existing.totalQty += rawQty;
-        }
-      } else {
-        const cat = (g.kategoriProduk || "FARMA").toUpperCase().trim() || "FARMA";
-        let cData = b.categoryMap.get(cat);
-        if (!cData) {
-          cData = { totalQty: 0, orderCount: 0, custQtyMap: new Map() };
-          b.categoryMap.set(cat, cData);
-        }
-        cData.totalQty += 1;
-        cData.orderCount += 1;
-        cData.custQtyMap.set(cName, (cData.custQtyMap.get(cName) || 0) + 1);
-        existing.totalQty += 1;
-      }
-
-      b.custMap.set(cName, existing);
-
       if (dMs > 0 && d) {
         if (!b.minDateMs || dMs < b.minDateMs) {
           b.minDateMs = dMs;
@@ -3681,7 +4155,6 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       const d = dashboardDateBasis === "tx" ? (g.transactionDate || g.orderDate) : (g.orderDate || g.transactionDate);
       const dMs = d && d !== "-" ? getCachedDateMs(d) : 0;
 
-      // Apply accurate millisecond-based Dashboard Date Range Filter
       if (filterStartMs > 0 && dMs < filterStartMs) continue;
       if (filterEndMs > 0 && dMs > filterEndMs) continue;
 
@@ -3694,92 +4167,6 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
     }
 
     const formatBucket = (b: ReturnType<typeof createBucket>) => {
-      // 1. Calculate Pareto Categories
-      const allCategories = Array.from(b.categoryMap.entries()).map(([cat, data]) => {
-        const topCustomers = Array.from(data.custQtyMap.entries())
-          .map(([name, qty]) => ({ name, qty }))
-          .sort((x, y) => y.qty - x.qty)
-          .slice(0, 3);
-        return {
-          category: cat,
-          totalQty: data.totalQty,
-          orderCount: data.orderCount,
-          topCustomers,
-        };
-      }).sort((x, y) => y.totalQty - x.totalQty);
-
-      const totalCategoryQty = allCategories.reduce((acc, c) => acc + c.totalQty, 0);
-      let runningCatQty = 0;
-      const paretoCategories: ParetoCategoryItem[] = allCategories.map((c) => {
-        runningCatQty += c.totalQty;
-        const pct = totalCategoryQty > 0 ? (c.totalQty / totalCategoryQty) * 100 : 0;
-        const cumPct = totalCategoryQty > 0 ? (runningCatQty / totalCategoryQty) * 100 : 0;
-        let paretoClass: "A" | "B" | "C" = "C";
-        if (cumPct <= 80 || (cumPct - pct < 80)) {
-          paretoClass = "A";
-        } else if (cumPct <= 95 || (cumPct - pct < 95)) {
-          paretoClass = "B";
-        }
-        return {
-          ...c,
-          pct,
-          cumPct,
-          paretoClass,
-        };
-      });
-
-      // 2. Calculate Pareto Products
-      const allProducts = Array.from(b.productMap.values()).map((p) => {
-        const topCustomers = Array.from(p.custQtyMap.entries())
-          .map(([name, qty]) => ({ name, qty }))
-          .sort((x, y) => y.qty - x.qty)
-          .slice(0, 3);
-        return {
-          code: p.code,
-          name: p.name,
-          category: p.category,
-          totalQty: p.totalQty,
-          orderCount: p.orderCount,
-          topCustomers,
-        };
-      }).sort((x, y) => y.totalQty - x.totalQty);
-
-      const totalProductQty = allProducts.reduce((acc, p) => acc + p.totalQty, 0);
-      let runningProdQty = 0;
-      const paretoProducts: ParetoProductItem[] = allProducts.slice(0, 50).map((p) => {
-        runningProdQty += p.totalQty;
-        const pct = totalProductQty > 0 ? (p.totalQty / totalProductQty) * 100 : 0;
-        const cumPct = totalProductQty > 0 ? (runningProdQty / totalProductQty) * 100 : 0;
-        let paretoClass: "A" | "B" | "C" = "C";
-        if (cumPct <= 80 || (cumPct - pct < 80)) {
-          paretoClass = "A";
-        } else if (cumPct <= 95 || (cumPct - pct < 95)) {
-          paretoClass = "B";
-        }
-        return {
-          ...p,
-          pct,
-          cumPct,
-          paretoClass,
-        };
-      });
-
-      // 3. Top Outlets/Customers by Order Volume with their top ordered products
-      const topCustomers: ParetoCustomerItem[] = Array.from(b.custMap.entries())
-        .map(([name, data]) => {
-          const topProducts = Array.from(data.products.values())
-            .sort((a, b) => b.qty - a.qty)
-            .slice(0, 6);
-          return {
-            name,
-            count: data.count,
-            totalQty: data.totalQty || data.count,
-            topProducts,
-          };
-        })
-        .sort((a, b) => (b.totalQty || 0) - (a.totalQty || 0))
-        .slice(0, 15);
-
       const totalActiveCount = b.belumCount + b.sudahCount;
       return {
         totalSO: b.soSet.size,
@@ -3793,9 +4180,9 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         katCounts: b.katCounts,
         jenisCounts: b.jenisCounts,
         prodCounts: b.prodCounts,
-        topCustomers,
-        paretoCategories,
-        paretoProducts,
+        topCustomers: dashboardPareto.topCustomers,
+        paretoCategories: dashboardPareto.paretoCategories,
+        paretoProducts: dashboardPareto.paretoProducts,
       };
     };
 
@@ -3810,7 +4197,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       mai,
       all,
     };
-  }, [mainView, grouped, dashboardDateBasis, dashboardStartDate, dashboardEndDate, dashboardWarehouseFilter]);
+  }, [mainView, grouped, dashboardDateBasis, dashboardStartDate, dashboardEndDate, dashboardWarehouseFilter, dashboardPareto]);
 
   // Precomputed SO Set per Warehouse: Depends ONLY on baseGroups and selectedWarehouse!
   // Decoupled from printedInvoices and qcOrders so polling QC or toggling print takes 0ms!
@@ -3845,32 +4232,15 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           if (normDo) set.add(normDo);
         }
 
-        // Check item-level orderNumbers only when different from group SO (using _rawItems to avoid memory expansion)
-        const rawItems = (g as any)._rawItems as Array<Record<string, unknown>> | undefined;
-        if (Array.isArray(rawItems)) {
-          for (let j = 0; j < rawItems.length; j++) {
-            const it = rawItems[j];
-            const itSO = it.order_number as string | undefined;
-            if (itSO && itSO !== "-" && itSO !== g.so) {
-              const rawItSO = String(itSO).trim().toUpperCase();
-              set.add(rawItSO);
-              const normIt = normalizeSO(rawItSO);
-              if (normIt) set.add(normIt);
-            }
-            const itRefSO = it.reference_order_number as string | undefined;
-            if (itRefSO && itRefSO !== "-") {
-              const rawItRefSO = String(itRefSO).trim().toUpperCase();
-              set.add(rawItRefSO);
-              const normItRef = normalizeSO(rawItRefSO);
-              if (normItRef) set.add(normItRef);
-            }
-            const itDo = (it.delivery_order || it.deliveryOrder || it.noDo) as string | undefined;
-            if (itDo && itDo !== "-") {
-              const rawItDo = String(itDo).trim().toUpperCase();
-              set.add(rawItDo);
-              const normItDo = normalizeSO(rawItDo);
-              if (normItDo) set.add(normItDo);
-            }
+        // Check item-level orderNumbers via precomputed _extraSOs (without triggering lazy g.items!)
+        const extraSOs = (g as any)._extraSOs as string[] | undefined;
+        if (extraSOs && extraSOs.length > 0) {
+          for (let j = 0; j < extraSOs.length; j++) {
+            const rawItSO = String(extraSOs[j]).trim().toUpperCase();
+            if (!rawItSO || rawItSO === "-") continue;
+            set.add(rawItSO);
+            const normIt = normalizeSO(rawItSO);
+            if (normIt) set.add(normIt);
           }
         }
       }
@@ -3920,18 +4290,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       const g = baseGroups[i];
       if ((g.entity || "MBI") === selectedWarehouse) {
         const inv = g.invoiceNumber || g.cleanInv || "";
-        const rawItems = (g as any)._rawItems as Array<Record<string, unknown>> | undefined;
-        let totQty = 0;
-        if (Array.isArray(rawItems)) {
-          for (let j = 0; j < rawItems.length; j++) {
-            totQty += Number(rawItems[j].qty) || 0;
-          }
-        }
+        const totQty = Number((g as any)._totalQty || 0);
         const detail = {
           customerName: g.customerName || "-",
           orderDate: g.orderDate || "-",
           transactionDate: g.transactionDate || g.orderDate || "-",
-          totalItems: g.totalItems || (rawItems ? rawItems.length : 0),
+          totalItems: g.totalItems || 0,
           totalQty: totQty,
           invoiceNumber: inv,
         };
@@ -3960,24 +4324,15 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           if (normDo) map.set(normDo, detail);
         }
 
-        // Also map item-level orderNumbers and DOs
-        if (Array.isArray(rawItems)) {
-          for (let j = 0; j < rawItems.length; j++) {
-            const it = rawItems[j];
-            const itSO = it.order_number as string | undefined;
-            if (itSO && itSO !== "-" && itSO !== g.so) {
-              const rawItSO = String(itSO).trim().toUpperCase();
-              map.set(rawItSO, detail);
-              const normIt = normalizeSO(rawItSO);
-              if (normIt) map.set(normIt, detail);
-            }
-            const itDo = (it.delivery_order || it.deliveryOrder || it.noDo) as string | undefined;
-            if (itDo && itDo !== "-") {
-              const rawItDo = String(itDo).trim().toUpperCase();
-              map.set(rawItDo, detail);
-              const normItDo = normalizeSO(rawItDo);
-              if (normItDo) map.set(normItDo, detail);
-            }
+        // Also map precomputed item-level orderNumbers and DOs without triggering lazy g.items
+        const extraSOs = (g as any)._extraSOs as string[] | undefined;
+        if (extraSOs && extraSOs.length > 0) {
+          for (let j = 0; j < extraSOs.length; j++) {
+            const rawItSO = String(extraSOs[j]).trim().toUpperCase();
+            if (!rawItSO || rawItSO === "-") continue;
+            map.set(rawItSO, detail);
+            const normIt = normalizeSO(rawItSO);
+            if (normIt) map.set(normIt, detail);
           }
         }
       }
@@ -4170,12 +4525,6 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
   togglePrintRef.current = togglePrint;
   toggleExpandRef.current = toggleExpand;
 
-  useEffect(() => {
-    if (pageData.length > 0 && selectedRowIndex >= pageData.length) {
-      setSelectedRowIndex(pageData.length - 1);
-    }
-  }, [pageData.length, selectedRowIndex]);
-
   const unprintedCountInFiltered = useMemo(() => {
     if ((filter as any) === "report_qc") return 0;
     if (filter === "belum") return filtered.length;
@@ -4293,9 +4642,15 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
     }
   }, [filtered, showToast]);
 
+  const mainViewRef = useRef(mainView);
+  useEffect(() => {
+    mainViewRef.current = mainView;
+  }, [mainView]);
+
   // Global Keyboard Navigation & Shortcut Controller (Lag-Free & Crash-Proof)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (mainViewRef.current !== "workspace") return;
       const target = e.target as HTMLElement | null;
       const isInput = target && (
         target.tagName === "INPUT" ||
@@ -4354,35 +4709,23 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         return;
       }
 
-      // Arrow Navigation (Instant & smooth scroll into view)
-      if (e.key === "ArrowDown" || e.key === "j") {
+      // Arrow Navigation (isolated in FakturTableBody -> zero Home re-render, 60fps when held down)
+      if (e.key === "ArrowDown" || e.key === "j" || e.key === "ArrowUp" || e.key === "k" || e.key === "ArrowRight" || e.key === "l" || e.key === "ArrowLeft" || e.key === "h") {
         e.preventDefault();
-        setSelectedRowIndex((prev) => {
-          const next = Math.min(maxRow, prev + 1);
-          const el = document.getElementById(`faktur-row-${next}`);
-          if (el) el.scrollIntoView({ block: "nearest", behavior: "auto" });
-          return next;
-        });
-        return;
-      }
-      if (e.key === "ArrowUp" || e.key === "k") {
-        e.preventDefault();
-        setSelectedRowIndex((prev) => {
-          const next = Math.max(0, prev - 1);
-          const el = document.getElementById(`faktur-row-${next}`);
-          if (el) el.scrollIntoView({ block: "nearest", behavior: "auto" });
-          return next;
-        });
-        return;
-      }
-      if (e.key === "ArrowRight" || e.key === "l") {
-        e.preventDefault();
-        setSelectedColIdx((prev) => Math.min(14, prev + 1));
-        return;
-      }
-      if (e.key === "ArrowLeft" || e.key === "h") {
-        e.preventDefault();
-        setSelectedColIdx((prev) => Math.max(0, prev - 1));
+        if (e.repeat) {
+          const nowPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
+          if (nowPerf - lastArrowNavTsRef.current < 16) return;
+          lastArrowNavTsRef.current = nowPerf;
+        }
+        if (e.key === "ArrowDown" || e.key === "j") {
+          tableNavCtrlRef.current?.moveRow(1, maxRow);
+        } else if (e.key === "ArrowUp" || e.key === "k") {
+          tableNavCtrlRef.current?.moveRow(-1, maxRow);
+        } else if (e.key === "ArrowRight" || e.key === "l") {
+          tableNavCtrlRef.current?.moveCol(1, 14);
+        } else {
+          tableNavCtrlRef.current?.moveCol(-1, 14);
+        }
         return;
       }
 
@@ -4391,14 +4734,16 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         e.preventDefault();
         if (e.repeat) return;
         setPage((p) => Math.min(totalPagesRef.current - 1, p + 1));
-        setSelectedRowIndex(0);
+        selectedRowIndexRef.current = 0;
+        tableNavCtrlRef.current?.setRow(0);
         return;
       }
       if (e.key === "PageUp") {
         e.preventDefault();
         if (e.repeat) return;
         setPage((p) => Math.max(0, p - 1));
-        setSelectedRowIndex(0);
+        selectedRowIndexRef.current = 0;
+        tableNavCtrlRef.current?.setRow(0);
         return;
       }
 
@@ -4498,18 +4843,26 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         return;
       }
       isUploadingRef.current = true;
-      setLoading(true);
+      const hadExistingRecords = (currentFakturDocsRef.current?.length || 0) > 0;
+      if (!hadExistingRecords) {
+        setLoading(true);
+      }
       setError(null);
+      showToast(`⏳ Memproses ${files.length} file (${files.map((f) => f.name).join(", ")})...`);
 
       try {
         const parsed: FakturRecord[] = [];
         const fileNames: string[] = [];
 
-        for (const file of files) {
+        for (let fi = 0; fi < files.length; fi++) {
+          const file = files[fi];
           fileNames.push(file.name);
           const p = await parseExcelFile(file, productOverridesRef.current);
           for (let j = 0; j < p.length; j++) {
             parsed.push(p[j]);
+          }
+          if (fi < files.length - 1) {
+            await new Promise((r) => setTimeout(r, 0));
           }
         }
 
@@ -4547,7 +4900,13 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         const importedAt = new Date().toISOString();
 
         // 1. Authoritative complete live printed keys from remote Firestore partitions, module caches, and refs
-        const serverLive = await fetchAllLivePrintKeys();
+        // Bounded 2.5s timeout so slow Firestore network never stalls upload UI
+        const serverLive = await Promise.race([
+          fetchAllLivePrintKeys().catch(() => ({ printedKeys: [] as string[], printedAtMap: {} as Record<string, string> })),
+          new Promise<{ printedKeys: string[]; printedAtMap: Record<string, string> }>((resolve) =>
+            setTimeout(() => resolve({ printedKeys: [], printedAtMap: {} }), 2500)
+          ),
+        ]);
         const livePrint = getLivePrintState();
         const livePrintedKeys = new Set<string>();
         serverLive.printedKeys.forEach((k) => livePrintedKeys.add(k));
@@ -4559,66 +4918,40 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           ...livePrint.printedAtMap,
           ...printedAtMapRef.current,
         };
-        let loadedProgression: InvoiceProgression | null = invoiceProgressionRef.current;
+        const loadedProgression: InvoiceProgression | null = invoiceProgressionRef.current;
         let existingDBDocs: FirestoreFakturDoc[] = currentFakturDocsRef.current || [];
 
-        // If existing docs are empty, fetch remote DB to guarantee zero data loss
+        // If existing docs are completely empty (uploaded immediately on cold start before Stage 1 finished),
+        // load fast lite archive (~1s) so merge has base records; otherwise keep UI instant and reconcile any gap after commit!
         if (existingDBDocs.length === 0) {
           try {
-            const res = await getExistingFakturs();
-            existingDBDocs = res.docs;
-            if (!loadedProgression) loadedProgression = res.progression;
-            if (res.printState) {
-              (res.printState.printedKeys || []).forEach((k) => livePrintedKeys.add(k));
-              Object.assign(livePrintedAtMap, res.printState.printedAtMap || {});
+            const liteRes = await fetchFaktursLiteFromTiDB().catch(() => null);
+            if (liteRes && liteRes.fakturs && liteRes.fakturs.length > 0) {
+              existingDBDocs = liteRes.fakturs;
+              currentFakturDocsRef.current = existingDBDocs;
             }
           } catch (err) {
-            console.warn("Could not fetch remote DB:", err);
+            console.warn("Could not fetch remote lite DB:", err);
           }
         }
 
-        // ── GAP DETECTION ──────────────────────────────────────────────────────────
-        // Jika memori lokal jauh di bawah TiDB total count (device baru buka / data
-        // belum selesai di-load), fetch delta TiDB SEBELUM merge agar invMap tidak
-        // kehilangan ribuan faktur yang belum ada di memori.  Ini mencegah
-        // "count berkurang" setelah upload (27938 → 27683, dsb.)
-        try {
-          const checkRes = await fetch("/api/tidb?action=check&clientCount=0&clientUpdated=0").catch(() => null);
-          if (checkRes && checkRes.ok) {
-            const checkData = await checkRes.json().catch(() => null);
-            const tidbTotal: number = checkData?.totalCount ?? 0;
-            const localTotal = existingDBDocs.length;
-            // Jika ada gap lebih dari 50 baris → fetch delta untuk menutup gap
-            if (tidbTotal > 0 && localTotal < tidbTotal - 50) {
-              console.info(`[Upload] Gap detected: local=${localTotal} tidb=${tidbTotal}. Fetching delta to close gap before merge…`);
-              const deltaRes = await fetchTiDBDelta(0).catch(() => null);
-              if (deltaRes && deltaRes.length > 0) {
-                // Merge delta ke existingDBDocs (non-destructive)
-                const tmpMap = new Map<string, FirestoreFakturDoc>();
-                existingDBDocs.forEach((d) => { const k = getAuthoritativeDocKey(d); if (k) tmpMap.set(k, d); });
-                deltaRes.forEach((d) => { const k = getAuthoritativeDocKey(d); if (k && !tmpMap.has(k)) tmpMap.set(k, d); });
-                existingDBDocs = Array.from(tmpMap.values());
-                currentFakturDocsRef.current = existingDBDocs;
-                console.info(`[Upload] After delta merge: local=${existingDBDocs.length}`);
-              }
-              // Jika gap masih besar, coba reconcile missing keys
-              if (existingDBDocs.length < tidbTotal - 200) {
-                const reconciledDocs = await reconcileMissingFromTiDB(existingDBDocs).catch(() => null);
-                if (reconciledDocs && reconciledDocs.length > 0) {
-                  const tmpMap2 = new Map<string, FirestoreFakturDoc>();
-                  existingDBDocs.forEach((d) => { const k = getAuthoritativeDocKey(d); if (k) tmpMap2.set(k, d); });
-                  reconciledDocs.forEach((d) => { const k = getAuthoritativeDocKey(d); if (k && !tmpMap2.has(k)) tmpMap2.set(k, d); });
-                  existingDBDocs = Array.from(tmpMap2.values());
-                  currentFakturDocsRef.current = existingDBDocs;
-                  console.info(`[Upload] After reconcile: local=${existingDBDocs.length}`);
-                }
-              }
-            }
+        // Precompute possible keys touched by this upload so prevDocSnapshotMap ONLY hashes touched docs
+        const touchedKeysPreview = new Set<string>();
+        for (let i = 0; i < parsed.length; i++) {
+          const r = parsed[i];
+          const isOra = r.jenisTransaksi === "ORA" || isOraCustomer(r.customerName);
+          const cleanInv = String(r.invoiceNumber || "").trim().replace(/-1P$/i, "");
+          if (!cleanInv || cleanInv === "-" || cleanInv === "0") continue;
+          const isMai = r.entity === "MAI";
+          const baseKey = r.invoiceKey || (isMai ? `MAI-${isOra ? `${cleanInv}-1P` : cleanInv}` : (isOra ? `${cleanInv}-1P` : cleanInv));
+          touchedKeysPreview.add(baseKey);
+          const fallbackKey = isMai ? `MAI-${cleanInv}` : cleanInv;
+          touchedKeysPreview.add(fallbackKey);
+          const incSO = String(r.orderNumber || "").trim();
+          if (incSO && incSO !== "-") {
+            touchedKeysPreview.add(`${baseKey}__${incSO}`);
           }
-        } catch (gapErr) {
-          console.warn("[Upload] Gap detection failed (non-critical):", gapErr);
         }
-        // ────────────────────────────────────────────────────────────────────────────
 
         // Unify with current in-memory documents to guarantee zero data loss between fast consecutive uploads
         const combinedExistingMap = new Map<string, FirestoreFakturDoc>();
@@ -4820,7 +5153,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
               printed_at: docPAt,
             });
           }
-          if (existingDBDocsUnified.length >= 500) {
+          if (existingDBDocsUnified.length >= 500 && touchedKeysPreview.has(k)) {
             prevDocSnapshotMap.set(k, getDocDirtySnapshot(invMap.get(k)!));
           }
         });
@@ -5321,15 +5654,17 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
         printedInvoicesRef.current = finalPrintedSet;
         printedAtMapRef.current = finalPrintedAtMap;
+        printedByMapRef.current = finalPrintedByMap;
 
         currentFakturDocsRef.current = payload;
 
         // ── STRICT ZERO PHANTOM DUPLICATE & ANTI-GLITCH (LOCKED_RULES.md Sec 1.A & 1.G) ──
-        // `payload` sudah dipastikan 100% lengkap melalui gap detection & reconciliation sebelum merge.
-        // Langsung assign `localRecs` utuh tanpa append `survivingOld` agar tidak pernah memicu lonjakan angka semu (misal 27.968).
+        // Langsung assign `localRecs` utuh agar update UI selesai instan (<100ms) tanpa zero-flash!
         setRecords(localRecs);
         setPrintedInvoices(finalPrintedSet);
         setPrintedAtMap(finalPrintedAtMap);
+        setPrintedByMap(finalPrintedByMap);
+        setIsArchiveReady(true);
         const notifPayload: UploadNotification = {
           warehouse: currentWh,
           fileName: fileNames.join(", "),
@@ -6566,7 +6901,6 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             <CustomersView 
               onSelectCustomerForFilter={(c) => { setSearch(c); setMainView("workspace"); }} 
               currentUser={currentUser}
-              initialWarehouse={selectedWarehouse}
             />
           )}
         </div>
@@ -6730,10 +7064,10 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
                   <div className="flex items-center gap-2 ml-2">
                     <span className="px-3 py-1.5 rounded-xl bg-blue-500/10 border border-blue-500/30 text-blue-600 dark:text-blue-400 text-xs sm:text-sm font-bold font-mono">
-                      {dashboardStats.totalCount.toLocaleString("id-ID")} Faktur Terbit
+                      {loading && records.length === 0 ? "..." : dashboardStats.totalCount.toLocaleString("id-ID")} Faktur Terbit
                     </span>
                     <span className="hidden sm:inline-block px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-xs sm:text-sm font-bold font-mono">
-                      {dashboardStats.totalSO.toLocaleString("id-ID")} SO
+                      {loading && records.length === 0 ? "..." : dashboardStats.totalSO.toLocaleString("id-ID")} SO
                     </span>
                   </div>
                 </div>
@@ -6746,7 +7080,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                 }`}>
                   <div className="text-xs text-slate-500 font-semibold">Total SO Terfaktur</div>
                   <div className="text-2xl sm:text-3xl font-black font-mono text-blue-600 dark:text-blue-400 mt-1">
-                    {dashboardStats.totalSO}
+                    {loading && records.length === 0 ? "..." : dashboardStats.totalSO}
                   </div>
                 </div>
 
@@ -6755,7 +7089,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                 }`}>
                   <div className="text-xs text-slate-500 font-semibold">Total Lembar Faktur</div>
                   <div className="text-2xl sm:text-3xl font-black font-mono text-indigo-600 dark:text-indigo-400 mt-1">
-                    {dashboardStats.totalCount}
+                    {loading && records.length === 0 ? "..." : dashboardStats.totalCount}
                   </div>
                 </div>
 
@@ -6797,7 +7131,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
                   <div className="flex items-baseline gap-2 mt-2">
                     <div className="text-xl sm:text-2xl font-black font-mono text-blue-600 dark:text-blue-400">
-                      {dashboardStats.mbi.totalCount.toLocaleString("id-ID")}
+                      {loading && records.length === 0 ? "..." : dashboardStats.mbi.totalCount.toLocaleString("id-ID")}
                     </div>
                     <span className="text-xs text-slate-500 font-semibold uppercase tracking-wider">Faktur Terbit</span>
                   </div>
@@ -6806,13 +7140,13 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                     <div>
                       <div className="text-[10px] text-slate-500 font-semibold uppercase">Total SO</div>
                       <div className="text-sm sm:text-base font-black font-mono mt-0.5 text-blue-600 dark:text-blue-400">
-                        {dashboardStats.mbi.totalSO}
+                        {loading && records.length === 0 ? "..." : dashboardStats.mbi.totalSO}
                       </div>
                     </div>
                     <div>
                       <div className="text-[10px] text-slate-500 font-semibold uppercase">Lembar Faktur</div>
                       <div className="text-sm sm:text-base font-black font-mono mt-0.5 text-blue-600 dark:text-blue-400">
-                        {dashboardStats.mbi.totalCount}
+                        {loading && records.length === 0 ? "..." : dashboardStats.mbi.totalCount}
                       </div>
                     </div>
                     <div>
@@ -6850,7 +7184,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
                   <div className="flex items-baseline gap-2 mt-2">
                     <div className="text-xl sm:text-2xl font-black font-mono text-teal-600 dark:text-teal-400">
-                      {dashboardStats.mai.totalCount.toLocaleString("id-ID")}
+                      {loading && records.length === 0 ? "..." : dashboardStats.mai.totalCount.toLocaleString("id-ID")}
                     </div>
                     <span className="text-xs text-slate-500 font-semibold uppercase tracking-wider">Faktur Terbit</span>
                   </div>
@@ -6859,13 +7193,13 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                     <div>
                       <div className="text-[10px] text-slate-500 font-semibold uppercase">Total SO</div>
                       <div className="text-sm sm:text-base font-black font-mono mt-0.5 text-emerald-600 dark:text-emerald-400">
-                        {dashboardStats.mai.totalSO}
+                        {loading && records.length === 0 ? "..." : dashboardStats.mai.totalSO}
                       </div>
                     </div>
                     <div>
                       <div className="text-[10px] text-slate-500 font-semibold uppercase">Lembar Faktur</div>
                       <div className="text-sm sm:text-base font-black font-mono mt-0.5 text-teal-600 dark:text-teal-400">
-                        {dashboardStats.mai.totalCount}
+                        {loading && records.length === 0 ? "..." : dashboardStats.mai.totalCount}
                       </div>
                     </div>
                     <div>
@@ -7084,7 +7418,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                 ? "bg-amber-950/60 border-amber-700/60 text-amber-300"
                 : "bg-amber-50 border-amber-300 text-amber-800"
             }`}>
-              {!isArchiveReady ? (
+              {!isArchiveReady || (loading && records.length === 0) ? (
                 <span className="text-[10px] animate-pulse">Sync...</span>
               ) : (
                 pendingQcList.length
@@ -7116,7 +7450,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                 ? "bg-slate-800 border-slate-600 text-white"
                 : "bg-white border-slate-300 text-slate-900"
             }`}>
-              {workspaceStats.belumCount}
+              {loading && records.length === 0 ? "..." : workspaceStats.belumCount}
             </div>
             <span className={`text-[9px] font-bold leading-none ${isDarkMode ? "text-slate-300" : "text-slate-700"}`}>
               {filter === "belum" ? "● Aktif" : "Sisa Antrean"}
@@ -7144,12 +7478,18 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                 ? "bg-slate-800 border-slate-600 text-white"
                 : "bg-white border-slate-300 text-slate-900"
             }`}>
-              {workspaceStats.totalCount}
+              {loading && records.length === 0 ? "..." : workspaceStats.totalCount}
             </div>
             <span className={`text-[9px] font-bold leading-none ${
               filter === "all" ? (isDarkMode ? "text-white" : "text-slate-900") : (isDarkMode ? "text-slate-400" : "text-slate-500")
             }`}>
-              {workspaceStats.totalItems > 0 ? `${workspaceStats.totalItems} Baris Item` : (filter === "all" ? "● Semua Aktif" : "Semua Data")}
+              {loading && records.length === 0
+                ? "Memuat data..."
+                : workspaceStats.totalItems > 0
+                ? `${workspaceStats.totalItems} Baris Item`
+                : filter === "all"
+                ? "● Semua Aktif"
+                : "Semua Data"}
             </span>
           </button>
 
@@ -7159,7 +7499,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
               Total SO
             </span>
             <div className={`my-0.5 font-black text-xs sm:text-sm font-mono tracking-tight ${isDarkMode ? "text-white" : "text-slate-900"}`}>
-              {workspaceStats.totalSO}
+              {loading && records.length === 0 ? "..." : workspaceStats.totalSO}
             </div>
             <span className={`text-[9px] font-semibold leading-none ${isDarkMode ? "text-slate-400" : "text-slate-500"}`}>
               SO Terdata
@@ -8135,797 +8475,30 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                         </td>
                       </tr>
                     ) : (
-                  pageData.map((g, rowIdx) => {
-                    const isExpanded = expandedInvoices.has(g.key);
-                    const isRowSelected = selectedRowIndex === rowIdx;
-                    const getCellCls = (colIdx: number) =>
-                      isRowSelected && selectedColIdx === colIdx
-                        ? (isDarkMode
-                            ? "ring-2 ring-white ring-inset bg-zinc-800 text-white font-bold"
-                            : "ring-2 ring-black ring-inset bg-zinc-200 text-black font-bold")
-                        : "";
-
-                    const onSelectCell = (colIdx: number) => {
-                      setSelectedRowIndex(rowIdx);
-                      setSelectedColIdx(colIdx);
-                    };
-
-                    return (
-                      <Fragment key={g.key}>
-                        <tr
-                          id={`faktur-row-${rowIdx}`}
-                          onClick={() => {
-                            setSelectedRowIndex(rowIdx);
-                            toggleExpand(g.key);
-                          }}
-                          className={`cursor-pointer transition-colors group ${
-                            isRowSelected
-                              ? (isDarkMode
-                                  ? "bg-zinc-800 border-l-4 border-l-blue-500 text-white font-semibold"
-                                  : "bg-blue-100 border-l-4 border-l-blue-600 text-blue-950 font-bold")
-                              : g.isDoubleInv
-                              ? (isDarkMode ? "bg-rose-950/20 hover:bg-rose-950/30" : "bg-rose-50/40 hover:bg-rose-100/40")
-                              : (isDarkMode ? "bg-[#09090b] hover:bg-zinc-900/60" : "bg-white hover:bg-blue-50/40")
-                          }`}
-                        >
-                          {/* Col 0: Expand */}
-                          <td
-                            className={`px-2 py-1.5 text-center text-[10px] font-bold border-r border-zinc-200 dark:border-zinc-800 ${
-                              isDarkMode ? "text-zinc-400 hover:text-white" : "text-zinc-400 hover:text-zinc-800"
-                            } ${getCellCls(0)} ${
-                              effectiveFreezeLevel !== "none"
-                                ? `sticky left-0 z-20 ${
-                                    isRowSelected
-                                      ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                      : g.isDoubleInv
-                                      ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                      : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                  }`
-                                : ""
-                            }`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onSelectCell(0);
-                              toggleExpand(g.key);
-                            }}
-                          >
-                            {isExpanded ? "▼" : "▶"}
-                          </td>
-
-                          {/* Col 1: Print Checkbox */}
-                          <td
-                            className={`px-2 py-1.5 text-center ${getCellCls(1)} ${
-                              effectiveFreezeLevel === "1"
-                                ? `sticky left-[32px] z-20 border-r-2 border-r-blue-500 shadow-md ${
-                                    isRowSelected
-                                      ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                      : g.isDoubleInv
-                                      ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                      : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                  }`
-                                : effectiveFreezeLevel !== "none"
-                                ? `sticky left-[32px] z-20 border-r border-zinc-200 dark:border-zinc-800 ${
-                                    isRowSelected
-                                      ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                      : g.isDoubleInv
-                                      ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                      : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                  }`
-                                : "border-r border-zinc-200 dark:border-zinc-800"
-                            }`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onSelectCell(1);
-                              if (!g.isQcQueue) togglePrint(g);
-                            }}
-                          >
-                            {g.isQcQueue ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleLocalQcDone(g.so);
-                                }}
-                                className={`px-2 py-1 rounded-md text-[10px] font-black uppercase tracking-tight flex items-center justify-center gap-1 shadow-2xs transition-colors cursor-pointer mx-auto ${
-                                  g.isQcDone
-                                    ? isDarkMode
-                                      ? "bg-emerald-950 text-emerald-300 border border-emerald-600 hover:bg-emerald-900"
-                                      : "bg-emerald-600 text-white border border-emerald-700 hover:bg-emerald-700 shadow-xs"
-                                    : isDarkMode
-                                    ? "bg-amber-950/60 text-amber-300 border border-amber-700/80 hover:bg-amber-900/60"
-                                    : "bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200"
-                                }`}
-                                title={g.isQcDone ? "Klik untuk ubah kembali ke PROSES" : "Klik untuk tandai DONE"}
-                              >
-                                {g.isQcDone ? "✓ DONE" : "⏳ PROSES"}
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={currentUser?.role === "readonly"}
-                                className={`w-6 h-6 mx-auto rounded-md flex items-center justify-center text-xs font-black transition-all ${
-                                  currentUser?.role === "readonly"
-                                    ? "cursor-not-allowed opacity-50"
-                                    : "cursor-pointer"
-                                } ${
-                                  g.allPrinted
-                                    ? "bg-emerald-500 text-white shadow-xs hover:bg-emerald-600 border border-emerald-600"
-                                    : isDarkMode
-                                    ? "border-2 border-zinc-700 hover:border-emerald-500 text-transparent hover:text-emerald-400 bg-zinc-900/80"
-                                    : "border-2 border-zinc-300 hover:border-emerald-500 hover:bg-emerald-50 text-transparent hover:text-emerald-600 bg-white shadow-2xs"
-                                }`}
-                                title={
-                                  currentUser?.role === "readonly"
-                                    ? "Akses Stranger (Hanya Lihat)"
-                                    : g.allPrinted
-                                    ? "✓ Sudah Dicetak (Terkunci permanen, tidak dapat di-unprint)"
-                                    : "Belum Dicetak (Klik untuk tandai selesai cetak)"
-                                }
-                              >
-                                {g.allPrinted ? "✓" : "○"}
-                              </button>
-                            )}
-                          </td>
-
-                          {/* Col 2: No SO */}
-                          {isColVisible("no_so") && (
-                            <td
-                              style={effectiveFreezeLevel === "2" || effectiveFreezeLevel === "3" ? { left: `${freezeOffsets.soOffset}px` } : undefined}
-                              className={`px-2.5 py-1.5 font-mono font-bold text-xs whitespace-nowrap ${
-                                isDarkMode ? "text-zinc-100" : "text-black"
-                              } ${getCellCls(2)} ${
-                                effectiveFreezeLevel === "2" && !isColVisible("no_inv")
-                                  ? `sticky z-20 border-r-2 border-r-blue-500 shadow-md ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : effectiveFreezeLevel === "2" || effectiveFreezeLevel === "3"
-                                  ? `sticky z-20 border-r border-zinc-200 dark:border-zinc-800 ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : "border-r border-zinc-200 dark:border-zinc-800"
-                              }`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(2);
-                              }}
-                            >
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span>{g.so}</span>
-                                {g.isDoubleInv && (
-                                  <span className="text-amber-500 font-bold" title="Double Invoice Detected">⚠</span>
-                                )}
-                              </div>
-                            </td>
-                          )}
-
-                          {/* Col 3: No Invoice */}
-                          {isColVisible("no_inv") && (
-                            <td
-                              style={effectiveFreezeLevel === "2" || effectiveFreezeLevel === "3" ? { left: `${freezeOffsets.invOffset}px` } : undefined}
-                              className={`px-2.5 py-1.5 font-mono font-black text-xs whitespace-nowrap ${
-                                isDarkMode ? "text-blue-400" : "text-blue-600"
-                              } ${getCellCls(3)} ${
-                                effectiveFreezeLevel === "2"
-                                  ? `sticky z-20 border-r-2 border-r-blue-500 shadow-md ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : effectiveFreezeLevel === "3"
-                                  ? `sticky z-20 border-r border-zinc-200 dark:border-zinc-800 ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : "border-r border-zinc-200 dark:border-zinc-800"
-                              }`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(3);
-                              }}
-                            >
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                {g.isQcQueue ? (
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-[10px] font-black tracking-wide border flex items-center gap-1 ${
-                                      isDarkMode
-                                        ? "bg-amber-950/80 text-amber-300 border-amber-700/80"
-                                        : "bg-amber-100 text-amber-800 border-amber-300"
-                                    }`}
-                                  >
-                                    ⏳ Menunggu Faktur
-                                  </span>
-                                ) : (
-                                  <span>{g.invoiceNumber}</span>
-                                )}
-                                {g.isRetur && (
-                                  <span
-                                    className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase border ${
-                                      isDarkMode
-                                        ? "bg-rose-950/80 text-rose-300 border-rose-800"
-                                        : "bg-rose-50 text-rose-700 border-rose-200"
-                                    }`}
-                                    title="Faktur Retur / Credit Memo (Nilai Minus)"
-                                  >
-                                    RETUR
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                          )}
-
-                          {/* Col 4: Kat Produk */}
-                          {isColVisible("kat_produk") && (
-                            <td
-                              style={effectiveFreezeLevel === "3" ? { left: `${freezeOffsets.katProdukOffset}px` } : undefined}
-                              className={`px-2 py-1.5 whitespace-nowrap ${getCellCls(4)} ${
-                                effectiveFreezeLevel === "3" && !isColVisible("jenis") && !isColVisible("pelanggan")
-                                  ? `sticky z-20 border-r-2 border-r-blue-500 shadow-md ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : effectiveFreezeLevel === "3"
-                                  ? `sticky z-20 border-r border-zinc-200 dark:border-zinc-800 ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : "border-r border-zinc-200 dark:border-zinc-800"
-                              }`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(4);
-                              }}
-                            >
-                              <span
-                                className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                                  isDarkMode
-                                    ? "bg-zinc-800 text-zinc-300 border-zinc-700"
-                                    : "bg-zinc-100 text-zinc-700 border-zinc-200"
-                                }`}
-                              >
-                                {g.kategoriProduk}
-                              </span>
-                            </td>
-                          )}
-
-                          {/* Col 5: Jenis & Gudang */}
-                          {isColVisible("jenis") && (
-                            <td
-                              style={effectiveFreezeLevel === "3" ? { left: `${freezeOffsets.jenisOffset}px` } : undefined}
-                              className={`px-2.5 py-1.5 text-center whitespace-nowrap ${getCellCls(5)} ${
-                                effectiveFreezeLevel === "3" && !isColVisible("pelanggan")
-                                  ? `sticky z-20 border-r-2 border-r-blue-500 shadow-md ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : effectiveFreezeLevel === "3"
-                                  ? `sticky z-20 border-r border-zinc-200 dark:border-zinc-800 ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : "border-r border-zinc-200 dark:border-zinc-800"
-                              }`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(5);
-                              }}
-                            >
-                              <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-mono font-black border ${
-                                g.jenisTransaksi === "ORA"
-                                  ? (isDarkMode ? "bg-purple-950/50 text-purple-300 border-purple-800/40" : "bg-purple-50 text-purple-700 border-purple-200")
-                                  : (isDarkMode ? "bg-zinc-800 text-zinc-300 border-zinc-700" : "bg-zinc-100 text-zinc-700 border-zinc-200")
-                              }`}>
-                                {g.jenisTransaksi} · {g.entity || "MBI"}
-                              </span>
-                            </td>
-                          )}
-
-                          {/* Col 6: Pelanggan (Wrap text, NO cut-off) */}
-                          {isColVisible("pelanggan") && (
-                            <td
-                              style={effectiveFreezeLevel === "3" ? { left: `${freezeOffsets.custOffset}px` } : undefined}
-                              className={`px-2.5 py-1.5 min-w-[180px] max-w-[280px] font-bold text-xs whitespace-normal break-words leading-tight ${
-                                isDarkMode ? "text-zinc-200" : "text-black"
-                              } ${getCellCls(6)} ${
-                                effectiveFreezeLevel === "3"
-                                  ? `sticky z-20 border-r-2 border-r-blue-500 shadow-md ${
-                                      isRowSelected
-                                        ? (isDarkMode ? "bg-zinc-800" : "bg-blue-100")
-                                        : g.isDoubleInv
-                                        ? (isDarkMode ? "bg-[#1e1014]" : "bg-[#fff1f2]")
-                                        : (isDarkMode ? "bg-[#09090b] group-hover:bg-zinc-900" : "bg-white group-hover:bg-blue-50/70")
-                                    }`
-                                  : "border-r border-zinc-200 dark:border-zinc-800"
-                              }`}
-                              title={g.customerName}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(6);
-                              }}
-                            >
-                              {g.customerName}
-                            </td>
-                          )}
-
-                          {/* Col 7b: Barang Catatan (J) for Report QC */}
-                          {(filter as any) === "report_qc" ? (
-                            <td
-                              className="px-2 py-1.5 text-center whitespace-nowrap border-r border-zinc-200 dark:border-zinc-800 font-mono text-[11px]"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              {(g.barangCatatan && g.barangCatatan > 0) ? (
-                                <span className={`px-2 py-0.5 rounded text-[11px] font-mono font-black border inline-flex items-center justify-center min-w-[24px] ${
-                                  isDarkMode ? "bg-amber-500/20 text-amber-300 border-amber-500/40" : "bg-amber-100 text-amber-900 border-amber-300 font-bold"
-                                }`}>
-                                  {g.barangCatatan}
-                                </span>
-                              ) : (
-                                <span className="text-zinc-500 font-mono text-[11px]">0</span>
-                              )}
-                            </td>
-                          ) : (
-                            isColVisible("tgl_faktur") && (
-                              <td
-                                className={`px-2 py-1.5 text-center whitespace-nowrap font-mono text-[11px] font-medium border-r border-zinc-200 dark:border-zinc-800 ${getCellCls(7)}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onSelectCell(7);
-                                }}
-                              >
-                                {g.transactionDate && g.transactionDate !== "-" ? g.transactionDate : g.orderDate}
-                              </td>
-                            )
-                          )}
-
-                          {/* Col 8: Tgl Order */}
-                          {isColVisible("tgl_order") && (
-                            <td
-                              className={`px-2 py-1.5 text-center whitespace-nowrap font-mono text-[11px] font-medium border-r border-zinc-200 dark:border-zinc-800 ${
-                                isDarkMode ? "text-zinc-500" : "text-zinc-500"
-                              } ${getCellCls(8)}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(8);
-                              }}
-                            >
-                              {g.orderDate && g.orderDate !== "-" ? g.orderDate : "-"}
-                            </td>
-                          )}
-
-                          {/* Col 9: Kat */}
-                          {isColVisible("kat") && (
-                            <td
-                              className={`px-2 py-1.5 text-center whitespace-nowrap border-r border-zinc-200 dark:border-zinc-800 ${getCellCls(9)}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(9);
-                              }}
-                            >
-                              <select
-                                value={g.kategori}
-                                disabled={currentUser?.role === "readonly"}
-                                onChange={(e) => {
-                                  handleUpdateCategory(g.invoiceKey, e.target.value as "1P" | "2P" | "3P", g.customerName);
-                                }}
-                                className={`px-2 py-0.5 rounded text-xs font-black border cursor-pointer transition-colors ${
-                                  currentUser?.role === "readonly" ? "cursor-not-allowed opacity-70" : ""
-                                } ${
-                                  g.kategori === "1P"
-                                    ? (isDarkMode ? "bg-rose-950 text-rose-300 border-rose-700/70" : "bg-rose-50 text-rose-800 border-rose-300")
-                                    : g.kategori === "2P"
-                                    ? (isDarkMode ? "bg-amber-950 text-amber-300 border-amber-700/70" : "bg-amber-50 text-amber-800 border-amber-300")
-                                    : (isDarkMode ? "bg-zinc-800 text-zinc-300 border-zinc-700 hover:border-zinc-500" : "bg-white text-zinc-800 border-zinc-200 hover:border-zinc-300 shadow-2xs")
-                                }`}
-                                title={
-                                  currentUser?.role === "readonly"
-                                    ? "Akses Stranger (Hanya Lihat)"
-                                    : "Klik untuk ubah Kategori (1P / 2P / 3P)"
-                                }
-                              >
-                                <option value="1P">1P</option>
-                                <option value="2P">2P</option>
-                                <option value="3P">3P</option>
-                              </select>
-                            </td>
-                          )}
-
-                          {/* Col 10: Wilayah (DK / LK) - Regular invoice table only */}
-                          {(filter as any) !== "report_qc" && isColVisible("dklk") && (
-                            <td
-                              className="px-2 py-1.5 text-center whitespace-nowrap border-r border-zinc-200 dark:border-zinc-800"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <select
-                                value={g.dklk || "-"}
-                                disabled={currentUser?.role === "readonly"}
-                                onChange={(e) => {
-                                  handleUpdateDkLk(g.invoiceKey, e.target.value as "DK" | "LK" | "-", g.customerName);
-                                }}
-                                className={`px-2 py-0.5 rounded text-xs font-black border cursor-pointer transition-colors ${
-                                  currentUser?.role === "readonly" ? "cursor-not-allowed opacity-70" : ""
-                                } ${
-                                  g.dklk === "DK"
-                                    ? (isDarkMode ? "bg-emerald-950 text-emerald-300 border-emerald-600/70" : "bg-emerald-50 text-emerald-800 border-emerald-300")
-                                    : g.dklk === "LK"
-                                    ? (isDarkMode ? "bg-indigo-950 text-indigo-300 border-indigo-600/70" : "bg-indigo-50 text-indigo-800 border-indigo-300")
-                                    : (isDarkMode ? "bg-zinc-800/60 text-zinc-500 border-zinc-700" : "bg-zinc-100 text-zinc-500 border-zinc-200")
-                                }`}
-                                title={
-                                  currentUser?.role === "readonly"
-                                    ? "Akses Stranger (Hanya Lihat)"
-                                    : "Klik untuk ubah Wilayah (DK: Dalam Kota, LK: Luar Kota)"
-                                }
-                              >
-                                <option value="-">-</option>
-                                <option value="DK">DK</option>
-                                <option value="LK">LK</option>
-                              </select>
-                            </td>
-                          )}
-
-                          {/* Col 10: Checker */}
-                          {(() => {
-                            const cInfo = g.isQcQueue ? null : getCheckerInfo(g.so, g.invoiceNumber, g.invoiceKey, g.entity);
-                            const checkerName = g.isQcQueue ? (g.checker || cInfo?.checker) : (cInfo?.checker || g.checker);
-                            const packerName = g.isQcQueue ? (g.packer || cInfo?.packer) : (cInfo?.packer || g.packer);
-                            const pickerName = g.isQcQueue ? (g.picker || cInfo?.picker) : (cInfo?.picker || g.picker);
-                            return (
-                              <>
-                                {isColVisible("checker") && (
-                                  <td
-                                    className={`px-2.5 py-1.5 whitespace-nowrap text-xs border-r border-zinc-200 dark:border-zinc-800 ${getCellCls(10)}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onSelectCell(10);
-                                    }}
-                                  >
-                                    {checkerName ? (
-                                      <span
-                                        className={`inline-flex items-center px-2 py-0.5 rounded-md font-bold text-[11px] truncate max-w-[150px] ${
-                                          isDarkMode
-                                            ? "bg-purple-950/60 text-purple-300 border border-purple-800/60"
-                                            : "bg-purple-100 text-purple-800 border border-purple-200"
-                                        }`}
-                                        title={`Checker: ${checkerName}`}
-                                      >
-                                        {checkerName}
-                                      </span>
-                                    ) : (
-                                      <span className={isDarkMode ? "text-zinc-600 font-bold" : "text-zinc-300 font-bold"}>-</span>
-                                    )}
-                                  </td>
-                                )}
-
-                                {/* Col 11: Packer */}
-                                {isColVisible("packer") && (
-                                  <td
-                                    className={`px-2.5 py-1.5 whitespace-nowrap text-xs border-r border-zinc-200 dark:border-zinc-800 ${getCellCls(11)}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onSelectCell(11);
-                                    }}
-                                  >
-                                    {packerName ? (
-                                      <span
-                                        className={`inline-flex items-center px-2 py-0.5 rounded-md font-bold text-[11px] truncate max-w-[150px] ${
-                                          isDarkMode
-                                            ? "bg-blue-950/60 text-blue-300 border border-blue-800/60"
-                                            : "bg-blue-100 text-blue-800 border border-blue-200"
-                                        }`}
-                                        title={`Packer: ${packerName}`}
-                                      >
-                                        {packerName}
-                                      </span>
-                                    ) : (
-                                      <span className={isDarkMode ? "text-zinc-600 font-bold" : "text-zinc-300 font-bold"}>-</span>
-                                    )}
-                                  </td>
-                                )}
-
-                                {/* Col 12: Picker */}
-                                {isColVisible("picker") && (
-                                  <td
-                                    className={`px-2.5 py-1.5 whitespace-nowrap text-xs border-r border-zinc-200 dark:border-zinc-800 ${getCellCls(12)}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onSelectCell(12);
-                                    }}
-                                  >
-                                    {pickerName ? (
-                                      <span
-                                        className={`inline-flex items-center px-2 py-0.5 rounded-md font-bold text-[11px] truncate max-w-[150px] ${
-                                          isDarkMode
-                                            ? "bg-amber-950/60 text-amber-300 border border-amber-800/60"
-                                            : "bg-amber-100 text-amber-800 border border-amber-200"
-                                        }`}
-                                        title={`Picker: ${pickerName}`}
-                                      >
-                                        {pickerName}
-                                      </span>
-                                    ) : (
-                                      <span className={isDarkMode ? "text-zinc-600 font-bold" : "text-zinc-300 font-bold"}>-</span>
-                                    )}
-                                  </td>
-                                )}
-                              </>
-                            );
-                          })()}
-
-                          {/* Col 13: Done Print Waktu OR Waktu Kirim for Report QC */}
-                          {isColVisible("waktu_print") && (
-                            <td
-                              className={`px-2.5 py-1.5 whitespace-nowrap font-mono text-[11px] border-r border-zinc-200 dark:border-zinc-800 ${getCellCls(13)}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(13);
-                              }}
-                            >
-                              {g.isQcQueue ? (
-                                <span className={`font-mono text-[11px] ${g.waktuKirim ? "text-zinc-700 dark:text-zinc-300 font-semibold" : "text-zinc-400"}`}>
-                                  {g.waktuKirim || "-"}
-                                </span>
-                              ) : g.allPrinted && g.printedAt ? (
-                                <div className="flex flex-col gap-0.5">
-                                  <span className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-semibold text-[11px] ${
-                                    isDarkMode
-                                      ? "text-emerald-400 bg-emerald-950/40 border-emerald-800/40"
-                                      : "text-emerald-700 bg-emerald-50 border-emerald-200"
-                                  }`}>
-                                    ⏱ {formatPrintTime(g.printedAt)}
-                                  </span>
-                                  {g.printedBy && (
-                                    <span className={`text-[9px] font-sans font-medium px-0.5 ${
-                                      isDarkMode ? "text-zinc-500" : "text-zinc-500"
-                                    }`}>
-                                      oleh: <strong>{String(g.printedBy)}</strong>
-                                    </span>
-                                  )}
-                                </div>
-                              ) : (
-                                <span className={isDarkMode ? "text-zinc-600 font-bold" : "text-zinc-300 font-bold"}>-</span>
-                              )}
-                            </td>
-                          )}
-
-                          {/* Col 14: Total Harga OR Total Qty/Item for Report QC */}
-                          {isColVisible("total") && (
-                            <td
-                              className={`px-2.5 py-1.5 text-right font-medium whitespace-nowrap ${
-                                isDarkMode
-                                  ? "text-white"
-                                  : "text-black"
-                              } ${getCellCls(14)}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectCell(14);
-                              }}
-                            >
-                              {g.isQcQueue ? (
-                                <div className="font-mono font-bold text-xs text-blue-600 dark:text-blue-400">
-                                  {g.totalItems > 0 ? `${g.totalItems} Qty` : "-"}
-                                </div>
-                              ) : (
-                                <>
-                                  <div className="font-mono font-black text-xs">
-                                    {formatRupiah(Math.round(g.totalHarga * 1.11 * 100) / 100)}
-                                  </div>
-                                  <div className={`text-[9px] font-mono font-medium ${isDarkMode ? "text-zinc-500" : "text-zinc-500"}`}>
-                                    DPP: {formatRupiah(Math.round(g.totalHarga * 100) / 100)}
-                                  </div>
-                                </>
-                              )}
-                            </td>
-                          )}
-                        </tr>
-
-                        {/* Expanded Detail Rows */}
-                        {isExpanded && (
-                          <tr className={isDarkMode ? "bg-[#080d19] border-b border-slate-800" : "bg-slate-50/80 border-b border-slate-200"}>
-                            <td colSpan={visibleColCount} className="p-3">
-                              <div className={`border rounded-xl p-3 shadow-xs space-y-3 ${
-                                isDarkMode ? "bg-[#0e1628] border-slate-700/70 text-slate-200 shadow-black/40" : "bg-white border-slate-200 text-slate-800"
-                              }`}>
-                                <div className={`flex flex-wrap items-center justify-between gap-2 pb-2 border-b text-xs ${
-                                  isDarkMode ? "border-slate-800 text-slate-300" : "border-slate-100 text-slate-600"
-                                }`}>
-                                  <div>
-                                    <span className={`font-semibold ${isDarkMode ? "text-white" : "text-slate-900"}`}>
-                                      Rincian Obat (Invoice: {g.invoiceNumber})
-                                    </span>
-                                    {g.isRetur && (
-                                      <span className={`ml-2 px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase border ${
-                                        isDarkMode
-                                          ? "bg-rose-950 text-rose-300 border-rose-700/60"
-                                          : "bg-rose-100 text-rose-700 border-rose-300"
-                                      }`}>
-                                        RETUR / CREDIT MEMO
-                                      </span>
-                                    )} · SO: <span className={`font-mono ${isDarkMode ? "text-slate-200" : "text-slate-900"}`}>{g.so}</span> · Pelanggan: <span className={`font-semibold ${isDarkMode ? "text-white" : "text-slate-900"}`}>{g.customerName}</span>
-                                    {g.allPrinted && g.printedAt && (
-                                      <span className="ml-3 inline-flex items-center gap-1 font-semibold text-emerald-400">
-                                        <span>⏱ Selesai Print:</span>
-                                        <span className="font-mono">{formatPrintTime(g.printedAt)}</span>
-                                      </span>
-                                    )}
-                                  </div>
-                                  {!g.isQcQueue && (
-                                    g.allPrinted ? (
-                                      <span className={`px-3 py-1 rounded-lg text-xs font-bold flex items-center gap-1 border select-none ${
-                                        isDarkMode ? "bg-emerald-950/60 text-emerald-300 border-emerald-800" : "bg-emerald-50 text-emerald-800 border-emerald-300"
-                                      }`}>
-                                        🔒 Selesai Cetak (Terkunci)
-                                      </span>
-                                    ) : (
-                                      <button
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          togglePrint(g);
-                                        }}
-                                        className="px-3 py-1 rounded-lg text-xs font-bold transition-colors bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
-                                      >
-                                        ✓ Tandai Selesai Print
-                                      </button>
-                                    )
-                                  )}
-                                </div>
-
-                                {g.isQcQueue && (!g.items || g.items.length === 0) ? (
-                                  <div className="py-6 text-center text-xs space-y-2">
-                                    <div className="flex items-center justify-center gap-2">
-                                      <span className="text-amber-500 font-bold text-sm">⏳ Data Antrean Selesai QC (Menunggu Faktur Oracle)</span>
-                                      {g.isQcDone && (
-                                        <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase border ${
-                                          isDarkMode
-                                            ? "bg-emerald-950 text-emerald-300 border-emerald-600"
-                                            : "bg-emerald-100 text-emerald-800 border-emerald-300"
-                                        }`}>
-                                          ✓ DONE QC
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="text-slate-400 max-w-md mx-auto">
-                                      Order fisik ini telah tercatat di GSheet Rekap SO / Rekap Lengkap. Nomor invoice dan rincian obat akan otomatis terisi dan order berpindah ke <strong>Belum Terprint</strong> seketika file XXCUST faktur di-upload.
-                                    </div>
-                                    <div className="flex flex-wrap justify-center gap-4 sm:gap-6 pt-2 font-mono text-[11px] text-slate-400">
-                                      <span>Waktu Kirim: {g.waktuKirim || "-"}</span>
-                                      <span>Total Item: {g.totalItems}</span>
-                                      <span className={g.barangCatatan && g.barangCatatan > 0 ? "text-rose-400 font-bold" : ""}>
-                                        Barang Catatan: {g.barangCatatan || 0}
-                                      </span>
-                                      <span>Status QC: <strong className={g.isQcDone ? "text-emerald-400" : "text-amber-400"}>{g.isQcDone ? "✓ DONE" : "⏳ PROSES"}</strong></span>
-                                      <span>Checker: {g.checker || "-"}</span>
-                                      <span>Packer: {g.packer || "-"}</span>
-                                      <span>Picker: {g.picker || "-"}</span>
-                                    </div>
-
-                                  </div>
-                                ) : (
-                                  <>
-                                    <table className="w-full text-xs text-left">
-                                  <thead>
-                                    <tr className={`border-b font-semibold ${
-                                      isDarkMode ? "text-slate-400 border-slate-700/80" : "text-slate-500 border-slate-100"
-                                    }`}>
-                                      <th className="py-1.5 px-2">Item Code</th>
-                                      <th className="py-1.5 px-2">Kat</th>
-                                      <th className="py-1.5 px-2">Item Description</th>
-                                      <th className="py-1.5 px-2 text-right">Qty</th>
-                                      <th className="py-1.5 px-2">UOM</th>
-                                      <th className="py-1.5 px-2">LOT Number</th>
-                                      <th className="py-1.5 px-2 text-right">Harga (DPP)</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className={`divide-y ${isDarkMode ? "divide-slate-800/60" : "divide-slate-100"}`}>
-                                    {g.items.map((it, idx) => (
-                                      <tr key={idx} className={isDarkMode ? "hover:bg-[#141e33]" : "hover:bg-slate-50"}>
-                                        <td className={`py-1.5 px-2 font-mono ${isDarkMode ? "text-slate-400" : "text-slate-600"}`}>{it.itemCode}</td>
-                                        <td className="py-1.5 px-2">
-                                          {currentUser?.role === "readonly" ? (
-                                            <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded ${
-                                              isDarkMode ? "bg-[#182542] text-slate-300 border border-slate-700/60" : "bg-slate-100 text-slate-700"
-                                            }`}>
-                                              {it.kategoriProduk || "FARMA"}
-                                            </span>
-                                          ) : (
-                                            <select
-                                              value={(it.kategoriProduk || "FARMA").toUpperCase()}
-                                              onChange={(e) => {
-                                                handleUpdateProductCategory(it.itemCode, it.itemDescription, e.target.value);
-                                              }}
-                                              className={`text-[10px] font-bold py-0.5 px-1.5 rounded border cursor-pointer focus:outline-none focus:ring-1 focus:ring-teal-500 transition-all ${
-                                                (it.kategoriProduk || "FARMA").toUpperCase() === "ALKES"
-                                                  ? (isDarkMode ? "bg-teal-950/70 text-teal-200 border-teal-700/70" : "bg-teal-50 text-teal-800 border-teal-300")
-                                                  : (it.kategoriProduk || "FARMA").toUpperCase() === "CCP"
-                                                  ? (isDarkMode ? "bg-sky-950/70 text-sky-200 border-sky-700/70" : "bg-sky-50 text-sky-800 border-sky-300")
-                                                  : (it.kategoriProduk || "FARMA").toUpperCase() === "PREKURSOR"
-                                                  ? (isDarkMode ? "bg-amber-950/70 text-amber-200 border-amber-700/70" : "bg-amber-50 text-amber-800 border-amber-300")
-                                                  : (it.kategoriProduk || "FARMA").toUpperCase() === "OOT"
-                                                  ? (isDarkMode ? "bg-purple-950/70 text-purple-200 border-purple-700/70" : "bg-purple-50 text-purple-800 border-purple-300")
-                                                  : (isDarkMode ? "bg-[#182542] text-slate-200 border-slate-700" : "bg-slate-50 text-slate-800 border-slate-200")
-                                              }`}
-                                            >
-                                              <option value="FARMA">FARMA</option>
-                                              <option value="ALKES">ALKES</option>
-                                              <option value="CCP">CCP</option>
-                                              <option value="PREKURSOR">PREKURSOR</option>
-                                              <option value="OOT">OOT</option>
-                                            </select>
-                                          )}
-                                        </td>
-                                        <td className={`py-1.5 px-2 font-medium ${isDarkMode ? "text-slate-200" : "text-slate-800"}`}>{it.itemDescription}</td>
-                                        <td className={`py-1.5 px-2 text-right font-mono font-semibold ${isDarkMode ? "text-white" : "text-slate-900"}`}>{it.qty}</td>
-                                        <td className={`py-1.5 px-2 ${isDarkMode ? "text-slate-400" : "text-slate-500"}`}>{it.uom}</td>
-                                        <td className={`py-1.5 px-2 font-mono ${isDarkMode ? "text-slate-400" : "text-slate-600"}`}>{it.lotNumber}</td>
-                                        <td className={`py-1.5 px-2 text-right font-medium ${
-                                          it.totalHarga < 0
-                                            ? "text-rose-500 font-bold"
-                                            : isDarkMode
-                                            ? "text-slate-200"
-                                            : "text-slate-900"
-                                        }`}>{formatRupiah(it.totalHarga)}</td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-
-                                {/* Summary Box (DPP, PPN 11%, Grand Total) */}
-                                <div className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-3 text-xs ${
-                                  isDarkMode ? "bg-[#0b1222] border-slate-700/80" : "bg-slate-50 border-slate-200"
-                                }`}>
-                                  <div className={`flex items-center gap-2 ${isDarkMode ? "text-slate-400" : "text-slate-600"}`}>
-                                    <span>📦 Total Item: <strong className={isDarkMode ? "text-white" : "text-slate-900"}>{g.items.length}</strong></span>
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-3 sm:gap-4 font-mono">
-                                    <div>
-                                      <span className={`text-[11px] mr-1 ${isDarkMode ? "text-slate-400" : "text-slate-500"}`}>Subtotal (DPP):</span>
-                                      <span className="font-semibold">Rp {formatRupiah(Math.round(g.totalHarga * 100) / 100)}</span>
-                                    </div>
-                                    <div>
-                                      <span className={`text-[11px] mr-1 ${isDarkMode ? "text-slate-400" : "text-slate-500"}`}>PPN (11%):</span>
-                                      <span className="font-semibold text-amber-500">Rp {formatRupiah(Math.round(g.totalHarga * 0.11 * 100) / 100)}</span>
-                                    </div>
-                                    <div className={`px-2.5 py-1 rounded-md border font-bold ${
-                                      isDarkMode ? "bg-blue-950/60 border-blue-800 text-blue-300" : "bg-blue-50 border-blue-200 text-blue-800"
-                                    }`}>
-                                      <span className="text-[11px] mr-1">Grand Total:</span>
-                                      <span>Rp {formatRupiah(Math.round(g.totalHarga * 1.11 * 100) / 100)}</span>
-                                    </div>
-                                  </div>
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        </td>
-                          </tr>
-                        )}
-                      </Fragment>
-                    );
-                  })
-                )}
+                      <FakturTableBody
+                        pageData={pageData}
+                        expandedInvoices={expandedInvoices}
+                        isDarkMode={isDarkMode}
+                        isReportQc={(filter as any) === "report_qc"}
+                        effectiveFreezeLevel={effectiveFreezeLevel}
+                        freezeOffsets={freezeOffsetsMemo}
+                        visibleCols={visibleColsObj}
+                        visibleColCount={visibleColCount}
+                        isReadOnly={currentUser?.role === "readonly"}
+                        getCheckerInfo={getCheckerInfo}
+                        onToggleExpand={toggleExpand}
+                        onTogglePrint={togglePrint}
+                        onToggleLocalQcDone={toggleLocalQcDone}
+                        onUpdateCategory={handleUpdateCategory}
+                        onUpdateDkLk={handleUpdateDkLk}
+                        onUpdateProductCategory={handleUpdateProductCategory}
+                        formatRupiah={formatRupiah}
+                        formatPrintTime={formatPrintTime}
+                        navCtrlRef={tableNavCtrlRef}
+                        selectedRowIndexRef={selectedRowIndexRef}
+                        selectedColIdxRef={selectedColIdxRef}
+                      />
+                    )}
               </tbody>
             </table>
           );
@@ -9067,31 +8640,39 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       </nav>
       </div>
 
-      {/* Master Modals */}
-      <QcAnnouncementModal
-        isOpen={showQcAnnouncement}
-        onClose={handleDismissQcAnnouncement}
-      />
-      <HowToUseModal
-        isOpen={showHowToUseModal}
-        onClose={() => setShowHowToUseModal(false)}
-        isDarkMode={isDarkMode}
-      />
-      <MasterApotekModal
-        isOpen={showApotekModal}
-        onClose={() => setShowApotekModal(false)}
-        categoryOverrides={categoryOverrides}
-        isDarkMode={isDarkMode}
-        initialWarehouse={selectedWarehouse}
-      />
-      <MasterProductModal
-        isOpen={showProductModal}
-        onClose={() => setShowProductModal(false)}
-        productOverrides={productOverrides}
-        onUpdateCategory={handleUpdateProductCategory}
-        isReadOnly={currentUser?.role === "readonly"}
-        isDarkMode={isDarkMode}
-      />
+      {/* Master Modals (Mounted on demand so closed modals do 0 background computation!) */}
+      {showQcAnnouncement && (
+        <QcAnnouncementModal
+          isOpen={showQcAnnouncement}
+          onClose={handleDismissQcAnnouncement}
+        />
+      )}
+      {showHowToUseModal && (
+        <HowToUseModal
+          isOpen={showHowToUseModal}
+          onClose={() => setShowHowToUseModal(false)}
+          isDarkMode={isDarkMode}
+        />
+      )}
+      {showApotekModal && (
+        <MasterApotekModal
+          isOpen={showApotekModal}
+          onClose={() => setShowApotekModal(false)}
+          categoryOverrides={categoryOverrides}
+          isDarkMode={isDarkMode}
+          initialWarehouse={selectedWarehouse}
+        />
+      )}
+      {showProductModal && (
+        <MasterProductModal
+          isOpen={showProductModal}
+          onClose={() => setShowProductModal(false)}
+          productOverrides={productOverrides}
+          onUpdateCategory={handleUpdateProductCategory}
+          isReadOnly={currentUser?.role === "readonly"}
+          isDarkMode={isDarkMode}
+        />
+      )}
       <LoginModal
         isOpen={showLoginModal}
         onClose={currentUser ? () => setShowLoginModal(false) : undefined}
@@ -9100,7 +8681,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         currentUser={currentUser}
         isDarkMode={isDarkMode}
       />
-      {canManageAccess(currentUser?.name) && (
+      {canManageAccess(currentUser?.name) && showApprovalModal && (
         <AccountApprovalModal
           isOpen={showApprovalModal}
           onClose={() => setShowApprovalModal(false)}
@@ -9130,52 +8711,58 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       )}
 
       {/* Export to Excel Date-Range Modal */}
-      <ExportExcelModal
-        isOpen={showExportModal}
-        onClose={() => setShowExportModal(false)}
-        groups={grouped}
-        isDarkMode={isDarkMode}
-        initialWarehouse={mainView === "dashboard" ? dashboardWarehouseFilter : selectedWarehouse}
-        initialStartDate={mainView === "dashboard" ? dashboardStartDate : ""}
-        initialEndDate={mainView === "dashboard" ? dashboardEndDate : ""}
-        initialDateBasis={mainView === "dashboard" ? (dashboardDateBasis === "tx" ? "transaction" : "order") : "order"}
-        initialSpecialFilter={
-          mainView === "workspace"
-            ? filter === "retur"
-              ? "retur"
-              : filter === "double"
-              ? "double"
+      {showExportModal && (
+        <ExportExcelModal
+          isOpen={showExportModal}
+          onClose={() => setShowExportModal(false)}
+          groups={grouped}
+          isDarkMode={isDarkMode}
+          initialWarehouse={mainView === "dashboard" ? dashboardWarehouseFilter : selectedWarehouse}
+          initialStartDate={mainView === "dashboard" ? dashboardStartDate : ""}
+          initialEndDate={mainView === "dashboard" ? dashboardEndDate : ""}
+          initialDateBasis={mainView === "dashboard" ? (dashboardDateBasis === "tx" ? "transaction" : "order") : "order"}
+          initialSpecialFilter={
+            mainView === "workspace"
+              ? filter === "retur"
+                ? "retur"
+                : filter === "double"
+                ? "double"
+                : "all"
               : "all"
-            : "all"
-        }
-        initialStatusFilter={
-          mainView === "workspace"
-            ? filter === "belum"
-              ? "unprinted"
-              : filter === "sudah"
-              ? "printed"
+          }
+          initialStatusFilter={
+            mainView === "workspace"
+              ? filter === "belum"
+                ? "unprinted"
+                : filter === "sudah"
+                ? "printed"
+                : "all"
               : "all"
-            : "all"
-        }
-        initialJenisFilter={mainView === "workspace" ? jenisFilter : "all"}
-        initialKatFilter={mainView === "workspace" ? katFilter : "all"}
-        initialDklkFilter={mainView === "workspace" ? dklkFilter : "all"}
-        initialKlasFilter={mainView === "workspace" ? klasFilter : "all"}
-        initialSearch={mainView === "workspace" ? search : ""}
-        resolveChecker={(g) => getCheckerInfo(g.so, g.invoiceNumber, g.invoiceKey, g.entity)}
-      />
+          }
+          initialJenisFilter={mainView === "workspace" ? jenisFilter : "all"}
+          initialKatFilter={mainView === "workspace" ? katFilter : "all"}
+          initialDklkFilter={mainView === "workspace" ? dklkFilter : "all"}
+          initialKlasFilter={mainView === "workspace" ? klasFilter : "all"}
+          initialSearch={mainView === "workspace" ? search : ""}
+          resolveChecker={(g) => getCheckerInfo(g.so, g.invoiceNumber, g.invoiceKey, g.entity)}
+        />
+      )}
 
-      <DatabaseStatsModal
-        isOpen={showDbStatsModal}
-        onClose={() => setShowDbStatsModal(false)}
-        isDarkMode={isDarkMode}
-      />
+      {showDbStatsModal && (
+        <DatabaseStatsModal
+          isOpen={showDbStatsModal}
+          onClose={() => setShowDbStatsModal(false)}
+          isDarkMode={isDarkMode}
+        />
+      )}
 
-      <ActivityLogModal
-        isOpen={showActivityLogModal}
-        onClose={() => setShowActivityLogModal(false)}
-        isDarkMode={isDarkMode}
-      />
+      {showActivityLogModal && (
+        <ActivityLogModal
+          isOpen={showActivityLogModal}
+          onClose={() => setShowActivityLogModal(false)}
+          isDarkMode={isDarkMode}
+        />
+      )}
 
       {/* Changelog & System Update Notes Modal (v2.1) - High Contrast & Polished Design */}
       {showChangelogModal && (

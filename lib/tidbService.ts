@@ -45,13 +45,13 @@ export async function syncFaktursToTiDB(
       })),
     }));
 
-    // SAFE & RELIABLE STREAMING UPSERT: max 25 fakturs & max 300KB per slice to avoid 413 / Vercel timeout
+    // SAFE & RELIABLE STREAMING UPSERT: max 100 fakturs & max 300KB per slice to avoid 413 / Vercel timeout
     const slices: typeof payload[] = [];
     let currentSlice: typeof payload = [];
     let currentSliceBytes = 0;
     for (const p of payload) {
       const pBytes = JSON.stringify(p).length + 2;
-      if (currentSlice.length > 0 && (currentSlice.length >= 25 || currentSliceBytes + pBytes > 300000)) {
+      if (currentSlice.length > 0 && (currentSlice.length >= 100 || currentSliceBytes + pBytes > 300000)) {
         slices.push(currentSlice);
         currentSlice = [p];
         currentSliceBytes = pBytes;
@@ -97,9 +97,9 @@ export async function syncFaktursToTiDB(
       return false;
     };
 
-    // Run 2 slices in parallel so large uploads commit 2x faster before tab close/refresh
-    for (let i = 0; i < slices.length; i += 2) {
-      await Promise.all(slices.slice(i, i + 2).map(upsertSliceWithRetry));
+    // Run 4 slices in parallel so large uploads commit rapidly before tab close/refresh
+    for (let i = 0; i < slices.length; i += 4) {
+      await Promise.all(slices.slice(i, i + 4).map(upsertSliceWithRetry));
     }
     // Notify all connected browsers/devices that TiDB has finished writing all chunks!
     await broadcastRealtimeSignal("fakturs");
@@ -162,6 +162,7 @@ export async function syncMissingFaktursToTiDB(localFakturs: FirestoreFakturDoc[
     if (!data.success || !Array.isArray(data.keys)) return 0;
     const serverKeySet = new Set<string>(data.keys);
     const missing = localFakturs.filter((f) => {
+      if ((f as any).items_pending || (f.extra as any)?.items_pending) return false;
       const k = getAuthoritativeDocKey(f) || String((f as any).invoice_key || f.id || "").trim();
       // Strictly prevent pushing phantom composite rows '__' or test rows back to TiDB
       if (!k || k.startsWith("TEST-") || k.includes("__")) return false;
@@ -333,44 +334,295 @@ export async function checkTiDBUpdates(
   return activeCheckPromise;
 }
 
+let activeDeltaPromise: Promise<FirestoreFakturDoc[] | null> | null = null;
+let activeDeltaSince = -1;
+
 export async function fetchTiDBDelta(sinceTimestamp: number): Promise<FirestoreFakturDoc[] | null> {
-  try {
-    const allDelta: FirestoreFakturDoc[] = [];
-    const nowSec = Math.floor(Date.now() / 1000);
-    // CRITICAL FAST ORIGIN LEAK GUARD:
-    // If sinceTimestamp is 0 or invalid, NEVER query from year 1970 (which would download all 20,000 invoices = 60MB)!
-    // If invalid or 0, strictly fallback to the last 12 hours (at most 100 rows < 50KB).
-    const validSince = Number(sinceTimestamp || 0);
-    const querySince = validSince > 0 ? Math.max(0, validSince - 10) : (nowSec - 43200);
-    let maxUpdated = querySince;
-    let cursor = "";
-    let pageCount = 0;
+  const validSince = Number(sinceTimestamp || 0);
+  if (activeDeltaPromise && activeDeltaSince === validSince) {
+    return activeDeltaPromise;
+  }
 
-    while (true) {
-      const url = `/api/tidb?action=delta&since=${querySince}&cursor=${encodeURIComponent(cursor)}&limit=5000`;
-      const res = await fetch(url);
-      if (!res.ok) break;
-      const data = await res.json();
-      if (!data.success || !Array.isArray(data.fakturs)) break;
+  activeDeltaSince = validSince;
+  activeDeltaPromise = (async () => {
+    try {
+      const allDelta: FirestoreFakturDoc[] = [];
+      const nowSec = Math.floor(Date.now() / 1000);
+      // CRITICAL FAST ORIGIN LEAK GUARD:
+      // If sinceTimestamp is 0 or invalid, NEVER query from year 1970 (which would download all 20,000 invoices = 60MB)!
+      // If invalid or 0, strictly fallback to the last 12 hours (at most 100 rows < 50KB).
+      const querySince = validSince > 0 ? Math.max(0, validSince - 10) : (nowSec - 43200);
+      let maxUpdated = querySince;
+      let cursor = "";
+      let pageCount = 0;
 
-      allDelta.push(...(data.fakturs as FirestoreFakturDoc[]));
-      if (Number(data.maxUpdated || 0) > maxUpdated) {
-        maxUpdated = Number(data.maxUpdated);
+      while (true) {
+        const url = `/api/tidb?action=delta&since=${querySince}&cursor=${encodeURIComponent(cursor)}&limit=5000`;
+        const res = await fetch(url);
+        if (!res.ok) break;
+        const data = await res.json();
+        if (!data.success || !Array.isArray(data.fakturs)) break;
+
+        allDelta.push(...(data.fakturs as FirestoreFakturDoc[]));
+        if (Number(data.maxUpdated || 0) > maxUpdated) {
+          maxUpdated = Number(data.maxUpdated);
+        }
+        pageCount++;
+        if (!data.hasMore || !data.nextCursor || data.fakturs.length === 0) break;
+        cursor = data.nextCursor;
+        if (pageCount > 10) break;
       }
-      pageCount++;
-      if (!data.hasMore || !data.nextCursor || data.fakturs.length === 0) break;
-      cursor = data.nextCursor;
-      if (pageCount > 10) break;
-    }
 
-    if (allDelta.length > 0) {
-      const arr = allDelta as (FirestoreFakturDoc[] & { maxUpdated?: number });
-      arr.maxUpdated = maxUpdated;
-      return arr;
+      if (allDelta.length > 0) {
+        const arr = allDelta as (FirestoreFakturDoc[] & { maxUpdated?: number });
+        arr.maxUpdated = maxUpdated;
+        return arr;
+      }
+      const emptyArr = [] as (FirestoreFakturDoc[] & { maxUpdated?: number });
+      emptyArr.maxUpdated = maxUpdated;
+      return emptyArr;
+    } catch (err) {
+      console.warn("[TiDB Delta] Delta fetch failed safely:", err);
+      return null;
+    } finally {
+      activeDeltaPromise = null;
     }
-    return [];
-  } catch (err) {
-    console.warn("[TiDB Delta] Delta fetch failed safely:", err);
+  })();
+
+  return activeDeltaPromise;
+}
+
+let activeFetchFaktursLitePromise: Promise<{ fakturs: FirestoreFakturDoc[]; maxUpdated: number; totalCount: number } | null> | null = null;
+
+/**
+ * Expand compact tuple array [id, no_faktur, no_sales_order, customer_name, order_date, transaction_date,
+ * jenis_transaksi, kategori, kategori_produk, status_cetak_01, printed_at, printed_by, total_harga, row_updated]
+ * into standard FirestoreFakturDoc structures.
+ */
+function expandCompactLiteRows(
+  rows: unknown[][],
+  unprintedMap: Record<string, any[]> = {}
+): FirestoreFakturDoc[] {
+  const docs: FirestoreFakturDoc[] = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const k = String(row[0] || "");
+    const isPrinted = Number(row[9]) === 1;
+    const ru = Number(row[13] || 0);
+    const ruIso = ru > 0 ? new Date(ru * 1000).toISOString() : new Date().toISOString();
+    const unpItems = !isPrinted ? (unprintedMap[k] || []) : [];
+    const preItems = Number(row[14] || 0);
+    const preQty = Number(row[15] || 0);
+    const isPending = isPrinted;
+    docs[i] = {
+      id: k,
+      no_faktur: String(row[1] || ""),
+      no_sales_order: String(row[2] || "-"),
+      customer_name: String(row[3] || "-"),
+      order_date: String(row[4] || "-"),
+      transaction_date: String(row[5] || row[4] || "-"),
+      jenis_transaksi: String(row[6] || "DOO") as "DOO" | "ORA",
+      kategori: String(row[7] || "3P") as any,
+      kategori_produk: String(row[8] || "FARMA"),
+      status_cetak: isPrinted,
+      printed_at: (row[10] as string | null) || null,
+      printed_by: (row[11] as string | null) || null,
+      row_updated: ru,
+      updated_at: ruIso,
+      ...(isPending ? { items_pending: true } : {}),
+      extra: {
+        nama_pelanggan: String(row[3] || "-"),
+        order_date: String(row[4] || "-"),
+        transaction_date: String(row[5] || row[4] || "-"),
+        jenis_transaksi: String(row[6] || "DOO"),
+        kategori: String(row[7] || "3P"),
+        kategori_produk: String(row[8] || "FARMA"),
+        total_harga: Number(row[12] || 0),
+        row_updated: ru,
+        updated_at: ruIso,
+        ...(preItems > 0 ? { _precomputedTotalItems: preItems } : {}),
+        ...(preQty !== 0 ? { _precomputedTotalQty: preQty } : {}),
+        ...(Array.isArray(row[16]) && row[16].length > 0 ? { _precomputedExtraSOs: row[16] } : {}),
+        ...(isPending ? { items_pending: true } : {}),
+        items: unpItems,
+      },
+    } as unknown as FirestoreFakturDoc;
+  }
+  return docs;
+}
+
+/**
+ * Pack FirestoreFakturDoc[] into compact tuple headers (~4MB total, ~50ms IDB read) + separated historical items map.
+ */
+function packCompactLitePayload(fakturs: FirestoreFakturDoc[]): {
+  lite: { rows: unknown[][]; unprintedItems: Record<string, any[]> };
+  itemsMap: Record<string, any[]>;
+} {
+  const rows: unknown[][] = new Array(fakturs.length);
+  const unprintedItems: Record<string, any[]> = {};
+  const itemsMap: Record<string, any[]> = {};
+
+  for (let i = 0; i < fakturs.length; i++) {
+    const f = fakturs[i];
+    const ex = (f.extra as Record<string, any>) || {};
+    const k = getAuthoritativeDocKey(f) || String((f as any).invoice_key || f.id || "");
+    const isPrinted = Boolean(f.status_cetak);
+    const ru = Number((f as any).row_updated || ex.row_updated || 0);
+    const items = Array.isArray(ex.items) ? ex.items : [];
+    const headerSO = String(f.no_sales_order || "").trim().toUpperCase();
+    let totItems = Number(ex._precomputedTotalItems || 0);
+    let totQty = Number(ex._precomputedTotalQty || 0);
+    let extraSOs: string[] = Array.isArray(ex._precomputedExtraSOs) ? ex._precomputedExtraSOs : [];
+    if (items.length > 0) {
+      totItems = items.length;
+      totQty = 0;
+      const soSet = new Set<string>();
+      for (let j = 0; j < items.length; j++) {
+        const it = items[j];
+        const rawQty = it?.qty;
+        const q = typeof rawQty === "number" ? rawQty : parseFloat(String(rawQty || "1").replace(/,/g, "")) || 0;
+        totQty += q;
+        const candidates = [it?.order_number, it?.reference_order_number, it?.delivery_order, it?.deliveryOrder, it?.noDo];
+        for (const c of candidates) {
+          const s = String(c || "").trim();
+          if (s && s !== "-" && s.toUpperCase() !== headerSO) {
+            soSet.add(s);
+          }
+        }
+      }
+      extraSOs = soSet.size > 0 ? Array.from(soSet) : [];
+      if (k) {
+        if (!isPrinted) {
+          unprintedItems[k] = items;
+        } else {
+          itemsMap[k] = items;
+        }
+      }
+    }
+    const tuple: unknown[] = [
+      k,
+      f.no_faktur || "",
+      f.no_sales_order || "-",
+      f.customer_name || ex.nama_pelanggan || "-",
+      f.order_date || ex.order_date || "-",
+      f.transaction_date || ex.transaction_date || f.order_date || "-",
+      f.jenis_transaksi || ex.jenis_transaksi || "DOO",
+      f.kategori || ex.kategori || "3P",
+      (f as any).kategori_produk || ex.kategori_produk || "FARMA",
+      isPrinted ? 1 : 0,
+      f.printed_at || null,
+      f.printed_by || null,
+      Number(ex.total_harga || 0),
+      ru,
+      totItems,
+      totQty,
+    ];
+    if (extraSOs.length > 0) tuple.push(extraSOs);
+    rows[i] = tuple;
+  }
+  return { lite: { rows, unprintedItems }, itemsMap };
+}
+
+/**
+ * Ultra-Fast ~1-Second Cold Start Fetcher (`lite_snapshot` -> `paged&lite=1` fallback):
+ * Fetches compact tuples for all 33k+ headers + full items_json for unprinted invoices in one ~850KB gzipped response,
+ * eliminating the 10–25s cold-start freeze after clearing browser cache.
+ */
+export async function fetchFaktursLiteFromTiDB(
+  versionTag?: number | string
+): Promise<{ fakturs: FirestoreFakturDoc[]; maxUpdated: number; totalCount: number } | null> {
+  if (activeFetchFaktursLitePromise) {
+    return activeFetchFaktursLitePromise;
+  }
+
+  activeFetchFaktursLitePromise = (async () => {
+    try {
+      const vQuery = versionTag ? `&_v=${encodeURIComponent(String(versionTag))}` : "";
+      const snapRes = await fetch(`/api/tidb?action=lite_snapshot${vQuery}`).catch(() => null);
+      if (snapRes && snapRes.ok) {
+        const snap = await snapRes.json().catch(() => null);
+        if (snap && snap.success && snap.compact && Array.isArray(snap.rows) && snap.rows.length > 0) {
+          const unprintedMap = (snap.unprintedItems && typeof snap.unprintedItems === "object")
+            ? (snap.unprintedItems as Record<string, any[]>)
+            : {};
+          const docs = expandCompactLiteRows(snap.rows, unprintedMap);
+          return {
+            fakturs: docs,
+            maxUpdated: Number(snap.maxUpdated || 0),
+            totalCount: Number(snap.totalCount || docs.length),
+          };
+        }
+      }
+
+      const PAGE_SIZE = 12000;
+      const firstRes = await fetch(`/api/tidb?action=paged&lite=1&limit=${PAGE_SIZE}&offset=0${vQuery}`);
+      if (!firstRes.ok) return null;
+      const firstData = await firstRes.json();
+      if (!firstData.success || !Array.isArray(firstData.fakturs)) return null;
+
+      const allFakturs: FirestoreFakturDoc[] = [...firstData.fakturs];
+      let maxUpdated = Number(firstData.maxUpdated || 0);
+      const totalCount = Number(firstData.totalCount || 0);
+
+      if (totalCount > PAGE_SIZE) {
+        const remainingOffsets: number[] = [];
+        for (let offset = PAGE_SIZE; offset < totalCount; offset += PAGE_SIZE) {
+          remainingOffsets.push(offset);
+        }
+
+        const fetchLitePage = async (offset: number): Promise<FirestoreFakturDoc[] | null> => {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const res = await fetch(`/api/tidb?action=paged&lite=1&limit=${PAGE_SIZE}&offset=${offset}&skipCount=1${vQuery}`);
+              if (res.ok) {
+                const data = await res.json();
+                if (data.success && Array.isArray(data.fakturs)) {
+                  if (Number(data.maxUpdated || 0) > maxUpdated) {
+                    maxUpdated = Number(data.maxUpdated);
+                  }
+                  return data.fakturs as FirestoreFakturDoc[];
+                }
+              }
+            } catch {}
+            if (attempt < 1) await new Promise((r) => setTimeout(r, 250));
+          }
+          return null;
+        };
+
+        const batchResults = await Promise.all(remainingOffsets.map(fetchLitePage));
+        for (const chunk of batchResults) {
+          if (chunk === null) return null;
+          allFakturs.push(...chunk);
+        }
+      }
+
+      return allFakturs.length > 0 ? { fakturs: allFakturs, maxUpdated, totalCount } : null;
+    } catch (err) {
+      console.warn("[TiDB Lite Read] Fetch failed safely:", err);
+      return null;
+    } finally {
+      activeFetchFaktursLitePromise = null;
+    }
+  })();
+
+  return activeFetchFaktursLitePromise;
+}
+
+export async function fetchSingleFakturByKey(invoiceKey: string): Promise<FirestoreFakturDoc | null> {
+  if (!invoiceKey) return null;
+  try {
+    const res = await fetch("/api/tidb", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "fetch_by_keys", keys: [invoiceKey] }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data.success && Array.isArray(data.fakturs) && data.fakturs.length > 0) {
+      return data.fakturs[0] as FirestoreFakturDoc;
+    }
+    return null;
+  } catch {
     return null;
   }
 }
@@ -387,59 +639,50 @@ export async function fetchFaktursFromTiDB(
 
   activeFetchFaktursPromise = (async () => {
     try {
-      const PAGE_SIZE = 3500;
+      const PAGE_SIZE = 2000;
       const vQuery = versionTag ? `&_v=${encodeURIComponent(String(versionTag))}` : "";
-      // Step 1: Fetch Page 0 using cursor pagination (Index-backed, 0 prior rows scanned!)
-      const firstRes = await fetch(`/api/tidb?action=paged&limit=${PAGE_SIZE}&cursor=${vQuery}`);
-      if (!firstRes.ok) return null;
-      const firstData = await firstRes.json();
-      if (!firstData.success || !Array.isArray(firstData.fakturs)) return null;
+      // Cursor-based pagination uses primary key index (fast O(log N) instead of slow OFFSET scan)
+      const allFakturs: FirestoreFakturDoc[] = [];
+      let maxUpdated = 0;
+      let cursor = "";
+      let isFirst = true;
+      let safetyCount = 0;
 
-      const allFakturs: FirestoreFakturDoc[] = [...firstData.fakturs];
-      let maxUpdated = Number(firstData.maxUpdated || 0);
-      const totalCount = Number(firstData.totalCount || 0);
-      let currentCursor: string | null = firstData.nextCursor || null;
-
-      // PROGRESSIVE HYDRATION: Emit first chunk immediately! (UI renders in 0.5s!)
-      if (onProgress && allFakturs.length > 0) {
-        onProgress(allFakturs, totalCount);
-      }
-
-      // Step 2: Stream remaining chunks sequentially with cursor (Each chunk finishes in <300ms!)
-      while (currentCursor && allFakturs.length < totalCount) {
-        let chunkDocs: FirestoreFakturDoc[] | null = null;
-        let nextCur: string | null = null;
-
+      while (safetyCount < 50) {
+        safetyCount++;
+        const url = isFirst
+          ? `/api/tidb?action=paged&limit=${PAGE_SIZE}&cursor=${encodeURIComponent(cursor)}${vQuery}`
+          : `/api/tidb?action=paged&limit=${PAGE_SIZE}&cursor=${encodeURIComponent(cursor)}&skipCount=1${vQuery}`;
+        let data: any = null;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            const res = await fetch(`/api/tidb?action=paged&limit=${PAGE_SIZE}&cursor=${encodeURIComponent(currentCursor)}&skipCount=1${vQuery}`);
+            const res = await fetch(url);
             if (res.ok) {
-              const data = await res.json();
-              if (data.success && Array.isArray(data.fakturs)) {
-                if (Number(data.maxUpdated || 0) > maxUpdated) {
-                  maxUpdated = Number(data.maxUpdated);
-                }
-                chunkDocs = data.fakturs as FirestoreFakturDoc[];
-                nextCur = data.nextCursor || null;
+              const json = await res.json();
+              if (json.success && Array.isArray(json.fakturs)) {
+                data = json;
                 break;
               }
             }
-          } catch {
-            // retry
-          }
-          if (attempt < 2) await new Promise((r) => setTimeout(r, (attempt + 1) * 300));
+          } catch {}
+          if (attempt < 2) await new Promise((r) => setTimeout(r, (attempt + 1) * 400));
         }
-
-        if (!chunkDocs || chunkDocs.length === 0) {
-          break;
+        if (!data) {
+          console.error("[TiDB Read] A page failed after 3 attempts; aborting partial archive save.");
+          return null;
         }
-
-        allFakturs.push(...chunkDocs);
-        currentCursor = nextCur;
-
-        if (onProgress) {
-          onProgress(allFakturs, totalCount);
+        allFakturs.push(...(data.fakturs as FirestoreFakturDoc[]));
+        if (Number(data.maxUpdated || 0) > maxUpdated) {
+          maxUpdated = Number(data.maxUpdated);
         }
+        if (onProgress && allFakturs.length > 0) {
+          onProgress(allFakturs, Number(data.totalCount || allFakturs.length));
+        }
+        isFirst = false;
+        if (!data.hasMore || !data.nextCursor || data.fakturs.length === 0) break;
+        cursor = String(data.nextCursor);
+        // Yield briefly to keep UI responsive at 60fps during background full hydration
+        await new Promise((r) => setTimeout(r, 15));
       }
 
       if (allFakturs.length > 0) {
@@ -467,8 +710,13 @@ export async function fetchFaktursFromTiDB(
 const DB_NAME = "faktur_tidb_cache_db";
 const STORE_NAME = "fakturs_store";
 const KEY = "cached_fakturs";
+const KEY_LITE = "cached_fakturs_lite_v2";
+const KEY_ITEMS = "cached_items_map_v2";
+const ITEMS_CHUNK_PREFIX = "cached_items_chunk_v3_";
+const ITEMS_META_KEY = "cached_items_meta_v3";
 const META_KEY = "cached_meta";
 const PRINT_STATE_KEY = "cached_print_state";
+const PARETO_CACHE_KEY = "cached_pareto_summary_v1";
 
 export interface CachedPrintState {
   printedKeys: string[];
@@ -480,6 +728,8 @@ export interface LocalCachedFaktursResult {
   fakturs: FirestoreFakturDoc[];
   maxUpdated: number;
   printState?: CachedPrintState;
+  paretoCache?: Record<string, any>;
+  isLiteCache?: boolean;
 }
 
 function openCacheDB(): Promise<IDBDatabase> {
@@ -498,27 +748,139 @@ function openCacheDB(): Promise<IDBDatabase> {
   });
 }
 
-export async function getLocalCachedFakturs(): Promise<LocalCachedFaktursResult | null> {
-  try {
-    const db = await openCacheDB();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, "readonly");
-      const store = tx.objectStore(STORE_NAME);
-      const reqDocs = store.get(KEY);
-      const reqMeta = store.get(META_KEY);
-      const reqPrint = store.get(PRINT_STATE_KEY);
+let activeGetLocalCachePromise: Promise<LocalCachedFaktursResult | null> | null = null;
 
-      tx.oncomplete = () => {
-        if (Array.isArray(reqDocs.result) && reqDocs.result.length > 0) {
+export async function getLocalCachedFakturs(): Promise<LocalCachedFaktursResult | null> {
+  if (activeGetLocalCachePromise) {
+    return activeGetLocalCachePromise;
+  }
+  activeGetLocalCachePromise = (async () => {
+    try {
+      const db = await openCacheDB();
+      return await new Promise<LocalCachedFaktursResult | null>((resolve) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        const reqLite = store.get(KEY_LITE);
+        const reqMeta = store.get(META_KEY);
+        const reqPrint = store.get(PRINT_STATE_KEY);
+        const reqPareto = store.get(PARETO_CACHE_KEY);
+
+        tx.oncomplete = () => {
           const maxUpdated = typeof reqMeta.result === "number" ? reqMeta.result : 0;
           const printState =
             reqPrint && reqPrint.result && typeof reqPrint.result === "object"
               ? (reqPrint.result as CachedPrintState)
               : undefined;
-          resolve({ fakturs: reqDocs.result as FirestoreFakturDoc[], maxUpdated, printState });
-        } else {
-          resolve(null);
+          const paretoCache =
+            reqPareto && reqPareto.result && typeof reqPareto.result === "object"
+              ? (reqPareto.result as Record<string, any>)
+              : undefined;
+
+          const liteVal = reqLite.result as { rows?: unknown[][]; unprintedItems?: Record<string, any[]> } | undefined;
+          if (liteVal && Array.isArray(liteVal.rows) && liteVal.rows.length > 0) {
+            const fakturs = expandCompactLiteRows(liteVal.rows, liteVal.unprintedItems || {});
+            resolve({ fakturs, maxUpdated, printState, paretoCache, isLiteCache: true });
+            return;
+          }
+
+          // Fallback to legacy KEY only if KEY_LITE doesn't exist yet
+          const txLegacy = db.transaction(STORE_NAME, "readonly");
+          const reqLegacy = txLegacy.objectStore(STORE_NAME).get(KEY);
+          txLegacy.oncomplete = () => {
+            if (Array.isArray(reqLegacy.result) && reqLegacy.result.length > 0) {
+              resolve({ fakturs: reqLegacy.result as FirestoreFakturDoc[], maxUpdated, printState, paretoCache, isLiteCache: false });
+            } else {
+              resolve(null);
+            }
+          };
+          txLegacy.onerror = () => resolve(null);
+        };
+        tx.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    } finally {
+      activeGetLocalCachePromise = null;
+    }
+  })();
+  return activeGetLocalCachePromise;
+}
+
+export async function setLocalCachedParetoEntry(
+  warehouseFilter: string,
+  entry: { count: number; topCustomers: any[]; paretoCategories: any[]; paretoProducts: any[] }
+): Promise<void> {
+  try {
+    const db = await openCacheDB();
+    await new Promise<void>((resolve) => {
+      const txRead = db.transaction(STORE_NAME, "readonly");
+      const req = txRead.objectStore(STORE_NAME).get(PARETO_CACHE_KEY);
+      txRead.oncomplete = () => {
+        const cur = (req.result && typeof req.result === "object" ? req.result : {}) as Record<string, any>;
+        const next = { ...cur, [warehouseFilter]: entry };
+        const txWrite = db.transaction(STORE_NAME, "readwrite");
+        txWrite.objectStore(STORE_NAME).put(next, PARETO_CACHE_KEY);
+        txWrite.oncomplete = () => resolve();
+        txWrite.onerror = () => resolve();
+      };
+      txRead.onerror = () => resolve();
+    });
+  } catch {}
+}
+
+export async function getLocalCachedItemsMap(): Promise<Record<string, any[]> | null> {
+  try {
+    const db = await openCacheDB();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const store = tx.objectStore(STORE_NAME);
+      const reqMeta = store.get(ITEMS_META_KEY);
+
+      tx.oncomplete = async () => {
+        const chunkCount = typeof reqMeta.result === "number" ? reqMeta.result : 0;
+        if (chunkCount > 0) {
+          try {
+            const txChunks = db.transaction(STORE_NAME, "readonly");
+            const cStore = txChunks.objectStore(STORE_NAME);
+            const reqs: IDBRequest[] = [];
+            for (let c = 0; c < chunkCount; c++) {
+              reqs.push(cStore.get(`${ITEMS_CHUNK_PREFIX}${c}`));
+            }
+            txChunks.oncomplete = () => {
+              const merged: Record<string, any[]> = {};
+              for (const r of reqs) {
+                if (typeof r.result === "string" && r.result.length > 2) {
+                  try {
+                    const obj = JSON.parse(r.result);
+                    if (obj && typeof obj === "object") Object.assign(merged, obj);
+                  } catch {}
+                }
+              }
+              resolve(Object.keys(merged).length > 0 ? merged : null);
+            };
+            txChunks.onerror = () => resolve(null);
+            return;
+          } catch {}
         }
+
+        // Legacy single-key fallback
+        const txLegacy = db.transaction(STORE_NAME, "readonly");
+        const reqLegacy = txLegacy.objectStore(STORE_NAME).get(KEY_ITEMS);
+        txLegacy.oncomplete = () => {
+          if (typeof reqLegacy.result === "string" && reqLegacy.result.length > 2) {
+            try {
+              const parsed = JSON.parse(reqLegacy.result);
+              resolve(parsed && typeof parsed === "object" ? (parsed as Record<string, any[]>) : null);
+            } catch {
+              resolve(null);
+            }
+          } else if (reqLegacy.result && typeof reqLegacy.result === "object") {
+            resolve(reqLegacy.result as Record<string, any[]>);
+          } else {
+            resolve(null);
+          }
+        };
+        txLegacy.onerror = () => resolve(null);
       };
       tx.onerror = () => resolve(null);
     });
@@ -534,29 +896,76 @@ let pendingCachedFaktursPayload: {
   printState?: CachedPrintState;
 } | null = null;
 
+async function flushCachedFaktursPayload(payload: {
+  fakturs: FirestoreFakturDoc[];
+  maxUpdated: number;
+  printState?: CachedPrintState;
+}): Promise<void> {
+  const { lite, itemsMap } = packCompactLitePayload(payload.fakturs);
+  const db = await openCacheDB();
+  const itemEntries = Object.entries(itemsMap);
+  const CHUNK_KEYS = 4500;
+  const chunks: string[] = [];
+  if (itemEntries.length > 0) {
+    for (let i = 0; i < itemEntries.length; i += CHUNK_KEYS) {
+      const obj: Record<string, any[]> = {};
+      const end = Math.min(i + CHUNK_KEYS, itemEntries.length);
+      for (let j = i; j < end; j++) {
+        obj[itemEntries[j][0]] = itemEntries[j][1];
+      }
+      chunks.push(JSON.stringify(obj));
+    }
+  }
+
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    store.put(lite, KEY_LITE);
+    if (chunks.length > 0) {
+      store.put(chunks.length, ITEMS_META_KEY);
+      for (let c = 0; c < chunks.length; c++) {
+        store.put(chunks[c], `${ITEMS_CHUNK_PREFIX}${c}`);
+      }
+      store.delete(KEY_ITEMS);
+    }
+    store.delete(KEY); // Purge legacy bloated blob so reads stay < 80ms
+    if (payload.maxUpdated > 0) {
+      store.put(payload.maxUpdated, META_KEY);
+    }
+    if (payload.printState && Array.isArray(payload.printState.printedKeys) && payload.printState.printedKeys.length > 0) {
+      store.put(payload.printState, PRINT_STATE_KEY);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
 export async function setLocalCachedFakturs(
   fakturs: FirestoreFakturDoc[],
   maxUpdated: number = 0,
-  printState?: CachedPrintState
+  printState?: CachedPrintState,
+  flushImmediately: boolean = false
 ): Promise<void> {
   if (!fakturs || fakturs.length === 0) return;
   pendingCachedFaktursPayload = { fakturs, maxUpdated, printState };
+
+  if (flushImmediately) {
+    if (cachedFaktursTimer) {
+      clearTimeout(cachedFaktursTimer);
+      cachedFaktursTimer = null;
+    }
+    try {
+      await flushCachedFaktursPayload(pendingCachedFaktursPayload);
+    } catch {}
+    return;
+  }
 
   if (cachedFaktursTimer) clearTimeout(cachedFaktursTimer);
   cachedFaktursTimer = setTimeout(async () => {
     try {
       const payload = pendingCachedFaktursPayload;
       if (!payload || !payload.fakturs || payload.fakturs.length === 0) return;
-      const db = await openCacheDB();
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      store.put(payload.fakturs, KEY);
-      if (payload.maxUpdated > 0) {
-        store.put(payload.maxUpdated, META_KEY);
-      }
-      if (payload.printState && Array.isArray(payload.printState.printedKeys) && payload.printState.printedKeys.length > 0) {
-        store.put(payload.printState, PRINT_STATE_KEY);
-      }
+      await flushCachedFaktursPayload(payload);
     } catch {
       // Non-blocking fail-safe
     }

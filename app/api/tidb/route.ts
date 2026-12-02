@@ -12,6 +12,11 @@ export const dynamic = "force-dynamic";
 // Short-term in-memory cache to protect against rapid client loops
 let memoryQcReportsCache: Record<string, { payload: any; ts: number }> = {};
 let memoryCheckCache: { payload: any; ts: number } | null = null;
+let memoryLiteSnapshotCache: { totalCount: number; maxUpdated: number; jsonStr: string; gzipBuf: Buffer; ts: number } | null = null;
+function invalidateFaktursMemoryCache() {
+  memoryCheckCache = null;
+  memoryLiteSnapshotCache = null;
+}
 let memoryCheckersCache: Record<string, { payload: any; ts: number }> = {};
 let memoryCustomersCache: Record<string, { payload: any; ts: number }> = {};
 let memoryReturnsStatsCache: Record<string, { payload: any; ts: number }> = {};
@@ -1562,6 +1567,7 @@ export async function GET(req: Request) {
           transaction_date: r.transaction_date || r.order_date || "-",
           jenis_transaksi: r.jenis_transaksi || "DOO",
           kategori: r.kategori || "3P",
+          kategori_produk: r.kategori_produk || "FARMA",
           status_cetak: Number(r.status_cetak) === 1,
           printed_at: r.printed_at || null,
           printed_by: r.printed_by || null,
@@ -1573,6 +1579,7 @@ export async function GET(req: Request) {
             transaction_date: r.transaction_date || r.order_date || "-",
             jenis_transaksi: r.jenis_transaksi || "DOO",
             kategori: r.kategori || "3P",
+            kategori_produk: r.kategori_produk || "FARMA",
             total_harga: Number(r.total_harga || 0),
             row_updated: rowUpdatedNum,
             updated_at: rowUpdatedIso,
@@ -1927,6 +1934,7 @@ export async function GET(req: Request) {
           transaction_date: r.transaction_date || r.order_date || "-",
           jenis_transaksi: r.jenis_transaksi || "DOO",
           kategori: r.kategori || "3P",
+          kategori_produk: r.kategori_produk || "FARMA",
           status_cetak: Number(r.status_cetak) === 1,
           printed_at: r.printed_at || null,
           printed_by: r.printed_by || null,
@@ -1938,6 +1946,7 @@ export async function GET(req: Request) {
             transaction_date: r.transaction_date || r.order_date || "-",
             jenis_transaksi: r.jenis_transaksi || "DOO",
             kategori: r.kategori || "3P",
+            kategori_produk: r.kategori_produk || "FARMA",
             total_harga: Number(r.total_harga || 0),
             row_updated: rowUpdatedNum,
             updated_at: rowUpdatedIso,
@@ -1955,13 +1964,213 @@ export async function GET(req: Request) {
     }
 
     // ==========================================
+    // 5.4. ULTRA-FAST COMPACT LITE SNAPSHOT (~850KB gzipped, 0 items_json scan on printed rows)
+    // ==========================================
+    if (action === "lite_snapshot") {
+      const versionParam = (searchParams.get("_v") || "").trim();
+      const hasVersionTag = Boolean(versionParam && versionParam !== "0");
+      const snapshotCacheControl = hasVersionTag
+        ? "public, max-age=15, s-maxage=60, stale-while-revalidate=300"
+        : "private, no-cache, no-store, must-revalidate";
+      const now = Date.now();
+      let totalCount = 0;
+      let maxUpdated = 0;
+      if (memoryCheckCache && (now - memoryCheckCache.ts < 20000)) {
+        totalCount = memoryCheckCache.payload.totalCount;
+        maxUpdated = memoryCheckCache.payload.maxUpdated;
+      } else {
+        const maxRes = (await conn.execute(
+          "SELECT UNIX_TIMESTAMP(updated_at) as max_updated FROM fakturs_archive ORDER BY updated_at DESC LIMIT 1;"
+        )) as Array<{ max_updated: number | null }>;
+        maxUpdated = Number(maxRes[0]?.max_updated || 0);
+        if (memoryCheckCache && memoryCheckCache.payload.maxUpdated === maxUpdated && (now - memoryCheckCache.ts < 120000)) {
+          totalCount = memoryCheckCache.payload.totalCount;
+        } else {
+          const countRes = (await conn.execute(
+            "SELECT COUNT(*) as count FROM fakturs_archive WHERE invoice_key NOT LIKE 'TEST-%';"
+          )) as Array<{ count: number }>;
+          totalCount = Number(countRes[0]?.count || 0);
+        }
+        memoryCheckCache = { payload: { totalCount, maxUpdated }, ts: now };
+      }
+
+      if (
+        memoryLiteSnapshotCache &&
+        memoryLiteSnapshotCache.totalCount === totalCount &&
+        memoryLiteSnapshotCache.maxUpdated === maxUpdated
+      ) {
+        const acceptEncoding = req.headers.get("accept-encoding") || "";
+        const etag = `"lite-${totalCount}-${maxUpdated}"`;
+        if (acceptEncoding.includes("gzip")) {
+          return new Response(new Uint8Array(memoryLiteSnapshotCache.gzipBuf), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Encoding": "gzip",
+              "Vary": "Accept-Encoding",
+              "Cache-Control": snapshotCacheControl,
+              "ETag": etag,
+            },
+          });
+        }
+        return new Response(memoryLiteSnapshotCache.jsonStr, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": snapshotCacheControl,
+            "ETag": etag,
+          },
+        });
+      }
+
+      // Build compact snapshot via index-backed cursor streaming (LOCKED_RULES Sec 10.3: Zero large OFFSET scans, 0 items_json read on printed rows)
+      const CHUNK = 5000;
+      const fetchUnprintedItems = async () => {
+        return (await conn.execute(
+          `SELECT invoice_key, items_json
+          FROM fakturs_archive
+          WHERE status_cetak = 0 AND invoice_key NOT LIKE 'TEST-%' AND items_json IS NOT NULL;`
+        )) as Array<{ invoice_key: string; items_json: string | null }>;
+      };
+
+      type LiteHeaderRow = {
+        invoice_key: string;
+        no_faktur: string;
+        no_sales_order: string;
+        customer_name: string;
+        order_date: string;
+        transaction_date: string;
+        jenis_transaksi: string;
+        kategori: string;
+        kategori_produk: string;
+        status_cetak: number;
+        printed_at: string | null;
+        printed_by: string | null;
+        total_harga: string | number;
+        row_updated?: number | string;
+      };
+
+      const fetchHeaderChunksByCursor = async () => {
+        const batches: LiteHeaderRow[][] = [];
+        let cursor = "";
+        let safety = 0;
+        while (safety < 40) {
+          safety++;
+          const batch = (await conn.execute(
+            `SELECT
+              invoice_key, no_faktur, no_sales_order, customer_name,
+              order_date, transaction_date, jenis_transaksi, kategori,
+              kategori_produk, status_cetak, printed_at, printed_by,
+              total_harga, UNIX_TIMESTAMP(updated_at) as row_updated
+            FROM fakturs_archive
+            WHERE invoice_key > ? AND invoice_key NOT LIKE 'TEST-%'
+            ORDER BY invoice_key ASC LIMIT ?;`,
+            [cursor, CHUNK]
+          )) as LiteHeaderRow[];
+          if (!batch || batch.length === 0) break;
+          batches.push(batch);
+          cursor = batch[batch.length - 1].invoice_key;
+          if (batch.length < CHUNK) break;
+        }
+        return batches;
+      };
+
+      const [unprintedRows, chunkResults] = await Promise.all([
+        fetchUnprintedItems(),
+        fetchHeaderChunksByCursor(),
+      ]);
+
+      const unprintedItems: Record<string, unknown[]> = {};
+      for (const u of unprintedRows) {
+        if (u.items_json) {
+          try {
+            const p = typeof u.items_json === "string" ? JSON.parse(u.items_json) : u.items_json;
+            if (Array.isArray(p) && p.length > 0) unprintedItems[u.invoice_key] = p;
+          } catch {}
+        }
+      }
+
+      // Tuple format: [invoice_key, no_faktur, no_sales_order, customer_name, order_date, transaction_date, jenis_transaksi, kategori, kategori_produk, status_cetak, printed_at, printed_by, total_harga, row_updated]
+      const compactRows: unknown[][] = [];
+      let realMaxUpdated = maxUpdated;
+      for (const batch of chunkResults) {
+        for (const r of batch) {
+          const ru = Number(r.row_updated || 0);
+          if (ru > realMaxUpdated) realMaxUpdated = ru;
+          compactRows.push([
+            r.invoice_key,
+            r.no_faktur,
+            r.no_sales_order || "-",
+            r.customer_name || "-",
+            r.order_date || "-",
+            r.transaction_date || r.order_date || "-",
+            r.jenis_transaksi || "DOO",
+            r.kategori || "3P",
+            r.kategori_produk || "FARMA",
+            Number(r.status_cetak) === 1 ? 1 : 0,
+            r.printed_at || null,
+            r.printed_by || null,
+            Number(r.total_harga || 0),
+            ru,
+          ]);
+        }
+      }
+
+      const payloadObj = {
+        success: true,
+        compact: true,
+        totalCount: compactRows.length || totalCount,
+        maxUpdated: realMaxUpdated,
+        rows: compactRows,
+        unprintedItems,
+      };
+      const jsonStr = JSON.stringify(payloadObj);
+      const gzipBuf = zlib.gzipSync(jsonStr);
+      memoryLiteSnapshotCache = {
+        totalCount,
+        maxUpdated,
+        jsonStr,
+        gzipBuf,
+        ts: Date.now(),
+      };
+
+      const acceptEncoding = req.headers.get("accept-encoding") || "";
+      const etag = `"lite-${totalCount}-${maxUpdated}"`;
+      if (acceptEncoding.includes("gzip")) {
+        return new Response(new Uint8Array(gzipBuf), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+            "Vary": "Accept-Encoding",
+            "Cache-Control": snapshotCacheControl,
+            "ETag": etag,
+          },
+        });
+      }
+      return new Response(jsonStr, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": snapshotCacheControl,
+          "ETag": etag,
+        },
+      });
+    }
+
+    // ==========================================
     // 5.5. CURSOR-PAGINATED FAKTURS (Safely bypasses 4.5MB Vercel serverless limit)
     // ==========================================
     if (action === "paged") {
-      const limit = Math.min(Number(searchParams.get("limit")) || 3500, 5000);
+      const isLite = searchParams.get("lite") === "1";
+      const maxAllowed = isLite ? 12000 : 5000;
+      const limit = Math.min(Number(searchParams.get("limit")) || (isLite ? 12000 : 3500), maxAllowed);
       const cursor = (searchParams.get("cursor") || "").trim();
       const hasOffset = searchParams.has("offset");
       const offset = Number(searchParams.get("offset") || 0);
+      const itemsSelectExpr = isLite
+        ? "IF(status_cetak = 0, items_json, NULL) as items_json"
+        : "items_json";
 
       const rows = (await conn.execute(
         hasOffset
@@ -1969,7 +2178,7 @@ export async function GET(req: Request) {
               invoice_key, no_faktur, no_sales_order, customer_name,
               order_date, transaction_date, jenis_transaksi, kategori,
               kategori_produk, status_cetak, printed_at, printed_by,
-              total_harga, items_json, UNIX_TIMESTAMP(updated_at) as row_updated
+              total_harga, ${itemsSelectExpr}, UNIX_TIMESTAMP(updated_at) as row_updated
             FROM fakturs_archive 
             WHERE invoice_key NOT LIKE 'TEST-%'
             ORDER BY invoice_key ASC LIMIT ? OFFSET ?;`
@@ -1977,7 +2186,7 @@ export async function GET(req: Request) {
               invoice_key, no_faktur, no_sales_order, customer_name,
               order_date, transaction_date, jenis_transaksi, kategori,
               kategori_produk, status_cetak, printed_at, printed_by,
-              total_harga, items_json, UNIX_TIMESTAMP(updated_at) as row_updated
+              total_harga, ${itemsSelectExpr}, UNIX_TIMESTAMP(updated_at) as row_updated
             FROM fakturs_archive 
             WHERE invoice_key > ? AND invoice_key NOT LIKE 'TEST-%'
             ORDER BY invoice_key ASC LIMIT ?;`,
@@ -2024,6 +2233,7 @@ export async function GET(req: Request) {
 
         const rowUpdatedNum = Number(r.row_updated || 0);
         const rowUpdatedIso = rowUpdatedNum > 0 ? new Date(rowUpdatedNum * 1000).toISOString() : new Date().toISOString();
+        const isItemsPending = isLite && Number(r.status_cetak) === 1 && !r.items_json;
 
         return {
           id: r.invoice_key,
@@ -2034,20 +2244,24 @@ export async function GET(req: Request) {
           transaction_date: r.transaction_date || r.order_date || "-",
           jenis_transaksi: r.jenis_transaksi || "DOO",
           kategori: r.kategori || "3P",
+          kategori_produk: r.kategori_produk || "FARMA",
           status_cetak: Number(r.status_cetak) === 1,
           printed_at: r.printed_at || null,
           printed_by: r.printed_by || null,
           row_updated: rowUpdatedNum,
           updated_at: rowUpdatedIso,
+          ...(isItemsPending ? { items_pending: true } : {}),
           extra: {
             nama_pelanggan: r.customer_name || "-",
             order_date: r.order_date || "-",
             transaction_date: r.transaction_date || r.order_date || "-",
             jenis_transaksi: r.jenis_transaksi || "DOO",
             kategori: r.kategori || "3P",
+            kategori_produk: r.kategori_produk || "FARMA",
             total_harga: Number(r.total_harga || 0),
             row_updated: rowUpdatedNum,
             updated_at: rowUpdatedIso,
+            ...(isItemsPending ? { items_pending: true } : {}),
             items: parsedItems,
           },
         };
@@ -2145,6 +2359,7 @@ export async function GET(req: Request) {
           transaction_date: r.transaction_date || r.order_date || "-",
           jenis_transaksi: r.jenis_transaksi || "DOO",
           kategori: r.kategori || "3P",
+          kategori_produk: r.kategori_produk || "FARMA",
           status_cetak: Number(r.status_cetak) === 1,
           printed_at: r.printed_at || null,
           printed_by: r.printed_by || null,
@@ -2156,6 +2371,7 @@ export async function GET(req: Request) {
             transaction_date: r.transaction_date || r.order_date || "-",
             jenis_transaksi: r.jenis_transaksi || "DOO",
             kategori: r.kategori || "3P",
+            kategori_produk: r.kategori_produk || "FARMA",
             total_harga: Number(r.total_harga || 0),
             row_updated: rowUpdatedNum,
             updated_at: rowUpdatedIso,
@@ -3906,7 +4122,7 @@ export async function POST(req: Request) {
         );
       }
 
-      memoryCheckCache = null;
+      invalidateFaktursMemoryCache();
       return Response.json({ success: true, count: fakturs.length, processed: fakturs.length });
     }
 
@@ -3921,6 +4137,7 @@ export async function POST(req: Request) {
         if (invKey) {
           await conn.execute("UPDATE fakturs_archive SET kategori = ?, updated_at = NOW() WHERE invoice_key = ? AND jenis_transaksi <> 'ORA'", [kat, invKey]);
         }
+        invalidateFaktursMemoryCache();
       }
       return Response.json({ success: true, updated: true });
     }
@@ -3943,7 +4160,7 @@ export async function POST(req: Request) {
           [isPrinted, printedAt, printedBy, ...slice]
         );
       }
-      memoryCheckCache = null;
+      invalidateFaktursMemoryCache();
 
       return Response.json({ success: true, updated: keys.length });
     }
@@ -3986,6 +4203,7 @@ export async function POST(req: Request) {
           transaction_date: r.transaction_date || r.order_date || "-",
           jenis_transaksi: r.jenis_transaksi || "DOO",
           kategori: r.kategori || "3P",
+          kategori_produk: r.kategori_produk || "FARMA",
           status_cetak: Number(r.status_cetak) === 1,
           printed_at: r.printed_at || null,
           printed_by: r.printed_by || null,
@@ -3997,6 +4215,7 @@ export async function POST(req: Request) {
             transaction_date: r.transaction_date || r.order_date || "-",
             jenis_transaksi: r.jenis_transaksi || "DOO",
             kategori: r.kategori || "3P",
+            kategori_produk: r.kategori_produk || "FARMA",
             total_harga: Number(r.total_harga || 0),
             row_updated: rowUpdatedNum,
             updated_at: rowUpdatedIso,
@@ -4309,6 +4528,7 @@ export async function POST(req: Request) {
         await conn.execute(`DELETE FROM fakturs_archive WHERE invoice_key IN (${ph})`, slice);
       }
 
+      invalidateFaktursMemoryCache();
       return Response.json({
         success: true,
         deletedDuplicates: keysToDelete.length,
@@ -4323,6 +4543,7 @@ export async function POST(req: Request) {
       } catch {
         await conn.execute("DELETE FROM fakturs_archive;");
       }
+      invalidateFaktursMemoryCache();
       return Response.json({
         success: true,
         message: "Seluruh data fakturs_archive di TiDB berhasil dihapus.",
