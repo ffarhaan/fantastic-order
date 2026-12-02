@@ -835,7 +835,17 @@ export async function GET(req: Request) {
         console.warn(`Direct Firebase sync error (${warehouse}):`, e);
       }
 
-      const rows = (await conn.execute(
+      await ensureCancelledQcTable(conn);
+      const cancelledRows = (await conn.execute(
+        `SELECT so_number FROM cancelled_qc_sos WHERE warehouse = ?`,
+        [warehouse]
+      )) as Array<{ so_number: string }>;
+      const cancelledSOs = cancelledRows
+        .map((r) => String(r?.so_number || "").trim())
+        .filter(Boolean);
+      const cancelledSoSet = new Set(cancelledSOs.map((s) => s.toUpperCase()));
+
+      const rawRows = (await conn.execute(
         `SELECT 
            q.warehouse,
            q.so_number,
@@ -859,7 +869,7 @@ export async function GET(req: Request) {
            q.sheet_row,
            q.updated_at
          FROM qc_reports q
-         LEFT JOIN cancelled_qc_sos cqs ON q.so_number = cqs.so_number
+         LEFT JOIN cancelled_qc_sos cqs ON q.so_number = cqs.so_number AND cqs.warehouse = q.warehouse
          WHERE q.warehouse = ?
            AND (q.customer_name IS NOT NULL OR q.waktu_kirim IS NOT NULL OR (q.no_do IS NOT NULL AND q.no_do != ''))
            AND cqs.so_number IS NULL
@@ -867,7 +877,10 @@ export async function GET(req: Request) {
          LIMIT 3000;`,
         [warehouse]
       )) as any[];
-      const payload = { success: true, count: rows.length, data: rows };
+      const rows = cancelledSoSet.size > 0
+        ? rawRows.filter((r) => !cancelledSoSet.has(String(r?.so_number || "").trim().toUpperCase()))
+        : rawRows;
+      const payload = { success: true, count: rows.length, data: rows, cancelledSOs };
       memoryQcReportsCache[cacheKey] = { payload, ts: Date.now() };
 
       return compressedJsonResponse(req, payload, responseHeaders);

@@ -646,14 +646,18 @@ export default function ReportQcView({
   const normalizeSO = (soStr: string) => (soStr || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
 
   const validWarehouseQcOrders = useMemo(() => {
+    const cancelledSet = new Set(
+      cancelledOrders.map((c) => String(c?.so_number || "").trim().toUpperCase()).filter(Boolean)
+    );
     return qcOrders.filter((qc) => {
       const cleanSo = (qc.so_number || "").trim();
       if (!cleanSo || cleanSo.length < 3 || cleanSo === "-" || cleanSo === "#N/A" || cleanSo.toLowerCase() === "buset") {
         return false;
       }
+      if (cancelledSet.has(cleanSo.toUpperCase())) return false;
       return (qc.warehouse || "MBI").toUpperCase() === warehouse;
     });
-  }, [qcOrders, warehouse]);
+  }, [qcOrders, warehouse, cancelledOrders]);
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true);

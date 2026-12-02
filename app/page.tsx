@@ -1305,14 +1305,29 @@ export default function Home() {
     }
   }, [qcOrders]);
 
+  // Cancelled QC SOs cache per warehouse (populated from TiDB `cancelled_qc_sos` & optimistic deletes)
+  const cancelledQcSosRef = useRef<{ MBI: Set<string>; MAI: Set<string> }>({
+    MBI: new Set(),
+    MAI: new Set(),
+  });
+  const isQcSoCancelled = useCallback((soNum: unknown, wh?: string) => {
+    const clean = String(soNum || "").trim().toUpperCase();
+    if (!clean) return false;
+    const whKey: "MBI" | "MAI" = String(wh || selectedWarehouseRef.current || "MBI").toUpperCase() === "MAI" ? "MAI" : "MBI";
+    return cancelledQcSosRef.current[whKey]?.has(clean) || false;
+  }, []);
+
   // Instant Report QC Merge Helper (Preserves live WebSocket additions against DB overwrite)
   const mergeQcItems = useCallback((prev: any[], incoming: any[]) => {
     const map = new Map<string, any>();
     for (const item of incoming) {
-      if (item && item.so_number) map.set(item.so_number.trim(), item);
+      if (!item || !item.so_number) continue;
+      if (isQcSoCancelled(item.so_number, item.warehouse)) continue;
+      map.set(item.so_number.trim(), item);
     }
     for (const p of prev) {
       if (!p || !p.so_number) continue;
+      if (isQcSoCancelled(p.so_number, p.warehouse)) continue;
       const k = p.so_number.trim();
       const existing = map.get(k);
       if (!existing) {
@@ -1333,7 +1348,7 @@ export default function Home() {
       }
     }
     return Array.from(map.values());
-  }, []);
+  }, [isQcSoCancelled]);
 
   // Fetch QC Reports (GSheet Rekap Lengkap / Rekap SO queue waiting for Oracle invoice)
   const lastQcSigRef = useRef<Record<string, string>>({});
@@ -1354,6 +1369,12 @@ export default function Home() {
       const d = await res.json();
       if (d && d.success && Array.isArray(d.data)) {
         lastQcFetchTsRef.current[wh] = Date.now();
+        if (Array.isArray(d.cancelledSOs)) {
+          cancelledQcSosRef.current[wh] = new Set(
+            d.cancelledSOs.map((s: any) => String(s || "").trim().toUpperCase()).filter(Boolean)
+          );
+        }
+        const activeCancelled = cancelledQcSosRef.current[wh];
         if (wh === selectedWarehouseRef.current) {
           const sig = d.data
             .map((r: any) => `${r.so_number}:${r.is_done}:${r.status}:${r.checker_name}:${r.packer_name}:${r.picker_name}:${r.barang_catatan}:${r.updated_at}`)
@@ -1362,6 +1383,22 @@ export default function Home() {
           if (changed) {
             lastQcSigRef.current[wh] = sig;
             setQcOrders((prev) => mergeQcItems(prev, d.data));
+          } else if (activeCancelled && activeCancelled.size > 0) {
+            // Even if server Rekap SO signature is unchanged, prune any cancelled SO injected early by Firebase RTDB listener
+            setQcOrders((prev) => {
+              const hasCancelled = prev.some(
+                (p) =>
+                  ((p?.warehouse || "MBI").toUpperCase() === wh) &&
+                  activeCancelled.has(String(p?.so_number || "").trim().toUpperCase())
+              );
+              return hasCancelled
+                ? prev.filter(
+                    (p) =>
+                      ((p?.warehouse || "MBI").toUpperCase() !== wh) ||
+                      !activeCancelled.has(String(p?.so_number || "").trim().toUpperCase())
+                  )
+                : prev;
+            });
           }
           if (fresh) {
             showToast(
@@ -1411,8 +1448,16 @@ const handleCancelQcOrder = useCallback(async (
     if (!confirmed) return false;
 
     try {
-      // 0ms instant visual optimistic update
-      setQcOrders((prev) => prev.filter((q) => (q.so_number || "").trim() !== cleanSo));
+      // 0ms instant visual optimistic update + lock client against RTDB re-injection
+      const activeWh = selectedWarehouseRef.current;
+      cancelledQcSosRef.current[activeWh].add(cleanSo.toUpperCase());
+      setQcOrders((prev) =>
+        prev.filter(
+          (q) =>
+            (q.warehouse || "MBI").toUpperCase() !== activeWh ||
+            (q.so_number || "").trim().toUpperCase() !== cleanSo.toUpperCase()
+        )
+      );
 
       const res = await fetch("/api/tidb", {
         method: "POST",
@@ -1550,6 +1595,7 @@ const handleCancelQcOrder = useCallback(async (
       if (!orderData || !orderData.so_number) return;
       const cleanSo = String(orderData.so_number).trim();
       if (!cleanSo || cleanSo === "-" || cleanSo === "#N/A") return;
+      if (cancelledQcSosRef.current[warehouse]?.has(cleanSo.toUpperCase())) return;
 
       let waktuKirim = "-";
       if (orderData.completedAt) {
@@ -2447,9 +2493,14 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
       // Step 1: Read local compact KEY_LITE IndexedDB cache INSTANTLY (< 80ms!)
       try {
-        if (typeof window !== "undefined" && localStorage.getItem("faktur_cache_schema_v") !== "tidb_lite_v6_20261202") {
+        if (typeof window !== "undefined" && localStorage.getItem("faktur_cache_schema_v") !== "tidb_lite_v7_20261202") {
           await clearLocalCachedFakturs().catch(() => {});
-          localStorage.setItem("faktur_cache_schema_v", "tidb_lite_v6_20261202");
+          try {
+            localStorage.removeItem("faktur_last_reconciled_meta");
+            localStorage.removeItem("faktur_last_client_push_meta");
+          } catch {}
+          lastReconciledMetaRef.current = null;
+          localStorage.setItem("faktur_cache_schema_v", "tidb_lite_v7_20261202");
         }
         if (typeof window !== "undefined") {
           try {
@@ -4278,6 +4329,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       if ((qc.warehouse || "MBI").toUpperCase() !== selectedWarehouse) return false;
 
       const cleanSo = qc.so_number.trim().toUpperCase();
+      if (cancelledQcSosRef.current[selectedWarehouse]?.has(cleanSo)) return false;
       const normSo = normalizeSO(cleanSo);
       // Mandat Baku Terkunci: Kartu Report QC menampilkan JUMLAH SO YANG BELUM MEMPUNYAI NO INVOICE.
       // Dilarang memotong/mengurangi hitungan hanya karena admin menandai DONE di QC.
