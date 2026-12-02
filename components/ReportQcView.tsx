@@ -14,6 +14,14 @@ export interface SoDetail {
   invoiceNumber?: string;
 }
 
+interface QcCancelMeta {
+  no_do?: string;
+  customer_name?: string;
+  waktu_kirim?: string;
+  total_item?: number;
+  total_qty?: number;
+}
+
 interface ReportQcViewProps {
   qcOrders: any[];
   warehouse: "MBI" | "MAI";
@@ -22,7 +30,7 @@ interface ReportQcViewProps {
   existingSOSet: Set<string>;
   soDetailsMap: Map<string, SoDetail>;
   onRefreshQc: (fresh?: boolean, versionTag?: string | number) => Promise<void>;
-  onCancelQcOrder?: (soNum: string) => Promise<void>;
+  onCancelQcOrder?: (soNum: string, meta?: QcCancelMeta) => Promise<boolean>;
   onOpenAnnouncement?: () => void;
 }
 
@@ -40,7 +48,7 @@ interface ReportQcRowProps {
   onSelectCell: (rowIdx: number, colIdx: number) => void;
   onCopyCell: (row: any, colIdx: number) => void;
   onMarkDone: (so: string) => void;
-  onCancelQcOrder?: (so: string) => void;
+  onCancelQcOrder?: (so: string, meta?: QcCancelMeta) => void;
   canCancel: boolean;
   onViewCatatan: (so: string) => void;
   setRowRef: (el: HTMLTableRowElement | null) => void;
@@ -248,17 +256,28 @@ const ReportQcRow = React.memo(
               </button>
             )}
 
-            {/* Cancel by Oracle (Owner SuperAdmin only) */}
-            {canCancel && onCancelQcOrder && !row.is_done_flag && (
+            {/* Tanda Hapus SO (Cancel by Oracle) */}
+            {canCancel && onCancelQcOrder && !row.is_invoiced && (
               <button
                 onClick={(e) => {
                   e.stopPropagation();
-                  onCancelQcOrder(row.so_number);
+                  onCancelQcOrder(row.so_number, {
+                    no_do: row.no_do && row.no_do !== "-" ? row.no_do : "",
+                    customer_name: row.customer_name && row.customer_name !== "-" ? row.customer_name : "",
+                    waktu_kirim: row.waktu_kirim && row.waktu_kirim !== "-" ? row.waktu_kirim : "",
+                    total_item: Number(row.total_item || 0),
+                    total_qty: Number(row.total_qty || 0),
+                  });
                 }}
-                className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 transition cursor-pointer"
-                title="Cancel by Oracle (Keluarkan dari Antrean)"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
+                  isDarkMode
+                    ? "bg-rose-500/10 text-rose-300 border-rose-500/30 hover:bg-rose-500/25 hover:text-rose-200"
+                    : "bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100 hover:text-rose-900"
+                }`}
+                title="Hapus SO dari Report QC (Cancel by Oracle)"
               >
-                ✕
+                <span>🗑️</span>
+                <span>Hapus</span>
               </button>
             )}
           </div>
@@ -506,15 +525,65 @@ export default function ReportQcView({
   onCancelQcOrder,
   onOpenAnnouncement,
 }: ReportQcViewProps) {
-  const [subTab, setSubTab] = useState<"rekap" | "catatan">("rekap");
+  const [subTab, setSubTab] = useState<"rekap" | "catatan" | "cancelled">("rekap");
   const [mainFilter, setMainFilter] = useState<"queue" | "all">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [page, setPage] = useState<number>(0);
   const [catatanPage, setCatatanPage] = useState<number>(0);
+  const [cancelledPage, setCancelledPage] = useState<number>(0);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [localDoneMap, setLocalDoneMap] = useState<Record<string, { doneBy: string; doneAt: string }>>({});
   const [qcNotedMap, setQcNotedMap] = useState<Record<string, QcCatatanBarangEntry[]>>({});
+  const [cancelledOrders, setCancelledOrders] = useState<any[]>([]);
   const lastNotedFetchRef = useRef<Record<string, number>>({});
+
+  const fetchCancelledOrders = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/tidb?action=cancelled_qc_sos&warehouse=${warehouse}`, { cache: "no-store" });
+      const d = await res.json();
+      if (d?.success && Array.isArray(d.data)) {
+        setCancelledOrders(d.data);
+      }
+    } catch (e) {
+      console.warn("Failed to fetch cancelled_qc_sos:", e);
+    }
+  }, [warehouse]);
+
+  useEffect(() => {
+    fetchCancelledOrders();
+  }, [fetchCancelledOrders]);
+
+  const handleCancelRow = useCallback(async (soNum: string, meta?: QcCancelMeta) => {
+    if (!onCancelQcOrder) return;
+    const ok = await onCancelQcOrder(soNum, meta);
+    if (ok) {
+      fetchCancelledOrders();
+    }
+  }, [onCancelQcOrder, fetchCancelledOrders]);
+
+  const handleRestoreCancelled = useCallback(async (soNum: string) => {
+    if (!soNum) return;
+    const confirmed = window.confirm(`Pulihkan SO "${soNum}" dari daftar Cancel Oracle?`);
+    if (!confirmed) return;
+    try {
+      const res = await fetch("/api/tidb", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "restore_qc_so",
+          so_number: soNum,
+          warehouse,
+          user_name: currentUser?.name || "Admin",
+          user_email: currentUser?.email || "",
+        }),
+      });
+      const d = await res.json();
+      if (d?.success) {
+        setCancelledOrders((prev) => prev.filter((item) => String(item.so_number || "").trim() !== soNum.trim()));
+        onRefreshQc(true);
+      }
+    } catch {}
+  }, [warehouse, currentUser, onRefreshQc]);
 
   const fetchQcNotedItems = useCallback(async (forceFresh = false) => {
     const now = Date.now();
@@ -591,6 +660,7 @@ export default function ReportQcView({
     try {
       await Promise.all([
         onRefreshQc(true),
+        fetchCancelledOrders(),
         subTab === "catatan" ? fetchQcNotedItems(true) : Promise.resolve(),
       ]);
     } finally {
@@ -1095,6 +1165,26 @@ export default function ReportQcView({
     return catatanBarangList.slice(start, start + PAGE_SIZE);
   }, [catatanBarangList, catatanPage]);
 
+  const filteredCancelledOrders = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return cancelledOrders;
+    return cancelledOrders.filter((it) => {
+      return (
+        String(it.so_number || "").toLowerCase().includes(q) ||
+        String(it.no_do || "").toLowerCase().includes(q) ||
+        String(it.customer_name || "").toLowerCase().includes(q) ||
+        String(it.cancelled_by || "").toLowerCase().includes(q) ||
+        String(it.reason || "").toLowerCase().includes(q)
+      );
+    });
+  }, [cancelledOrders, searchQuery]);
+
+  const totalCancelledPages = Math.ceil(filteredCancelledOrders.length / PAGE_SIZE) || 1;
+  const pagedCancelled = useMemo(() => {
+    const start = cancelledPage * PAGE_SIZE;
+    return filteredCancelledOrders.slice(start, start + PAGE_SIZE);
+  }, [filteredCancelledOrders, cancelledPage]);
+
   // KEYBOARD NAVIGATION ZERO-LAG (Ref-based 120 FPS, isolated single listener)
   const pagedOrdersRef = useRef(pagedOrders);
   pagedOrdersRef.current = pagedOrders;
@@ -1352,7 +1442,7 @@ export default function ReportQcView({
     selectedCatatanColIdxRef.current = 2;
   }, []);
 
-  const canCancel = isSuperAdminUser(currentUser?.name);
+  const canCancel = isSuperAdminUser(currentUser?.name) || isSuperAdminUser(currentUser?.email);
 
   return (
     <div
@@ -1369,8 +1459,8 @@ export default function ReportQcView({
 
       {/* TOP BAR: Sub-Tabs & Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3 mb-3">
-        {/* Left: Sub-tabs (Rekap SO vs Catatan Barang) */}
-        <div className="flex items-center gap-1.5">
+        {/* Left: Sub-tabs (Rekap SO vs Catatan Barang vs SO Cancel Oracle) */}
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() => {
               setSubTab("rekap");
@@ -1422,6 +1512,37 @@ export default function ReportQcView({
             </span>
           </button>
 
+          {(cancelledOrders.length > 0 || subTab === "cancelled") && (
+            <button
+              onClick={() => {
+                setSubTab("cancelled");
+                setCancelledPage(0);
+                fetchCancelledOrders();
+              }}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                subTab === "cancelled"
+                  ? "bg-rose-500/20 text-rose-300 border border-rose-500/40 shadow-sm"
+                  : isDarkMode
+                  ? "text-rose-300/80 hover:text-rose-200 hover:bg-rose-950/30 border border-rose-500/20"
+                  : "text-rose-700 hover:text-rose-900 hover:bg-rose-50 border border-rose-200"
+              }`}
+              title="Daftar No SO yang dihapus karena di-cancel oleh Oracle"
+            >
+              <span>🚫 SO Cancel Oracle</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                  subTab === "cancelled"
+                    ? "bg-rose-400 text-slate-950"
+                    : isDarkMode
+                    ? "bg-rose-950 text-rose-300 border border-rose-500/30"
+                    : "bg-rose-100 text-rose-800 border border-rose-300"
+                }`}
+              >
+                {cancelledOrders.length} SO
+              </span>
+            </button>
+          )}
+
           {onOpenAnnouncement && (
             <button
               onClick={onOpenAnnouncement}
@@ -1465,6 +1586,7 @@ export default function ReportQcView({
                 setSearchQuery(e.target.value);
                 setPage(0);
                 setCatatanPage(0);
+                setCancelledPage(0);
                 setSelectedRowIndex(0);
                 setSelectedCatatanRowIndex(0);
               }}
@@ -1481,6 +1603,7 @@ export default function ReportQcView({
                   setSearchQuery("");
                   setPage(0);
                   setCatatanPage(0);
+                  setCancelledPage(0);
                   setSelectedRowIndex(0);
                   setSelectedCatatanRowIndex(0);
                 }}
@@ -1578,9 +1701,13 @@ export default function ReportQcView({
             <>
               Menampilkan {pagedOrders.length} dari {filteredRekapOrders.length} SO &bull; Hal {page + 1}/{totalPages}
             </>
-          ) : (
+          ) : subTab === "catatan" ? (
             <>
               Menampilkan {pagedCatatan.length} dari {catatanBarangList.length} Catatan &bull; Hal {catatanPage + 1}/{totalCatatanPages}
+            </>
+          ) : (
+            <>
+              Menampilkan {pagedCancelled.length} dari {filteredCancelledOrders.length} SO Cancel Oracle &bull; Hal {cancelledPage + 1}/{totalCancelledPages}
             </>
           )}
         </div>
@@ -1638,7 +1765,7 @@ export default function ReportQcView({
                       onSelectCell={onSelectCell}
                       onCopyCell={copyCellContent}
                       onMarkDone={handleMarkDone}
-                      onCancelQcOrder={onCancelQcOrder}
+                      onCancelQcOrder={handleCancelRow}
                       canCancel={canCancel}
                       onViewCatatan={onViewCatatan}
                       setRowRef={(el) => {
@@ -1683,6 +1810,127 @@ export default function ReportQcView({
                     selectedRowIndexRef.current = 0;
                   }}
                   disabled={page >= totalPages - 1}
+                  className="px-3 py-1 border rounded-lg font-semibold disabled:opacity-30 hover:bg-slate-800/40 transition cursor-pointer"
+                >
+                  Berikutnya
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : subTab === "cancelled" ? (
+        /* TAB 3: DAFTAR SO CANCEL ORACLE */
+        <div className={`rounded-lg border shadow-sm overflow-hidden ${isDarkMode ? "border-slate-800/60 bg-slate-900/30" : "border-slate-300 bg-white"}`}>
+          <div className="overflow-x-auto max-h-[64vh] overflow-y-auto">
+            <table className="w-full text-left text-xs font-sans border-collapse">
+              <thead
+                className={`sticky top-0 z-10 uppercase tracking-wider text-[11px] font-bold border-b ${
+                  isDarkMode
+                    ? "bg-slate-900 border-slate-800 text-slate-300"
+                    : "bg-slate-100 border-slate-200 text-slate-700"
+                }`}
+              >
+                <tr>
+                  <th className="px-3 py-2.5">No SO</th>
+                  <th className="px-3 py-2.5">NO DO</th>
+                  <th className="px-3 py-2.5">Apotek / Pelanggan</th>
+                  <th className="px-3 py-2.5">Waktu Kirim QC</th>
+                  <th className="px-3 py-2.5 text-center">Alasan / Status</th>
+                  <th className="px-3 py-2.5">Dihapus Oleh</th>
+                  <th className="px-3 py-2.5">Waktu Cancel</th>
+                  {canCancel && <th className="px-3 py-2.5 text-center">Aksi</th>}
+                </tr>
+              </thead>
+              <tbody
+                className={`divide-y font-mono ${
+                  isDarkMode ? "divide-slate-800/60 text-slate-200" : "divide-slate-200 text-slate-800"
+                }`}
+              >
+                {pagedCancelled.length === 0 ? (
+                  <tr>
+                    <td colSpan={canCancel ? 8 : 7} className="py-16 text-center text-xs text-slate-400 font-sans">
+                      ✨ Tidak ada No SO yang di-cancel oleh Oracle di gudang {warehouse}.
+                    </td>
+                  </tr>
+                ) : (
+                  pagedCancelled.map((item) => (
+                    <tr
+                      key={`${item.warehouse}-${item.so_number}`}
+                      className={isDarkMode ? "hover:bg-rose-950/15" : "hover:bg-rose-50/50"}
+                    >
+                      <td className="px-3 py-2 font-bold text-rose-400 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>🚫</span>
+                          <span>{item.so_number}</span>
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">{item.no_do || "-"}</td>
+                      <td className="px-3 py-2 font-sans max-w-xs truncate" title={item.customer_name || "-"}>
+                        {item.customer_name || "-"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-[11px]">{item.waktu_kirim || "-"}</td>
+                      <td className="px-3 py-2 text-center whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                            isDarkMode
+                              ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                              : "bg-rose-100 text-rose-800 border-rose-300"
+                          }`}
+                        >
+                          {item.reason || "Cancel by Oracle"}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-sans whitespace-nowrap">{item.cancelled_by || "-"}</td>
+                      <td className="px-3 py-2 whitespace-nowrap text-[11px]">
+                        {item.created_at
+                          ? new Date(String(item.created_at).replace(" ", "T") + (String(item.created_at).includes("Z") ? "" : "Z")).toLocaleString("id-ID")
+                          : "-"}
+                      </td>
+                      {canCancel && (
+                        <td className="px-3 py-2 text-center whitespace-nowrap">
+                          <button
+                            onClick={() => handleRestoreCancelled(item.so_number)}
+                            className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
+                              isDarkMode
+                                ? "bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700"
+                                : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
+                            }`}
+                            title="Pulihkan SO kembali ke antrean Report QC"
+                          >
+                            ↩️ Pulihkan
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {totalCancelledPages > 1 && (
+            <div
+              className={`p-2.5 border-t flex items-center justify-between text-xs transition-colors ${
+                isDarkMode
+                  ? "bg-slate-900/90 border-slate-800 text-slate-400"
+                  : "bg-slate-50 border-slate-200 text-slate-700"
+              }`}
+            >
+              <span>
+                Halaman <strong>{cancelledPage + 1}</strong> dari <strong>{totalCancelledPages}</strong> ({filteredCancelledOrders.length}{" "}
+                SO Cancel)
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => setCancelledPage((p) => Math.max(0, p - 1))}
+                  disabled={cancelledPage === 0}
+                  className="px-3 py-1 border rounded-lg font-semibold disabled:opacity-30 hover:bg-slate-800/40 transition cursor-pointer"
+                >
+                  Sebelumnya
+                </button>
+                <button
+                  onClick={() => setCancelledPage((p) => Math.min(totalCancelledPages - 1, p + 1))}
+                  disabled={cancelledPage >= totalCancelledPages - 1}
                   className="px-3 py-1 border rounded-lg font-semibold disabled:opacity-30 hover:bg-slate-800/40 transition cursor-pointer"
                 >
                   Berikutnya

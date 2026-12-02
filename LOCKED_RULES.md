@@ -580,3 +580,10 @@ Bagian ini adalah aturan permanen yang mengikat seluruh modul sinkronisasi, data
      2. Laptop pengunggah langsung menyiarkan sinyal WebSocket Firebase (`broadcastRealtimeSignal("fakturs")`) dalam waktu **< 300 ms**.
      3. Seluruh laptop dan pengguna lain yang sedang membuka aplikasi menerima sinyal WebSocket seketika dan **HANYA mengunduh baris baru yang diupload** (`fetchTiDBDelta`, misal 50–200 faktur baru).
      4. Dalam waktu **kurang dari 1 detik**, seluruh laptop di kantor langsung menampilkan angka dan faktur baru secara serentak tanpa mengunduh ulang seluruh arsip 32.530 baris dan tanpa membebani kuota database.
+
+7. **Penguncian Mutlak Arsitektur Kecepatan & Realtime (`KEY_LITE`, Zero Routine Polling, & Isolasi Render Baris - LOCKED TOTAL)**:
+   - **DILARANG KERAS** mengubah, memperlambat, atau membongkar arsitektur kecepatan dan realtime yang sudah aktif:
+     1. **Hidrasi Instan `KEY_LITE` + `KEY_ITEMS` IndexedDB**: Cache lokal ringkas (`cached_archive_lite_v3` + chunked items `cached_items_chunk_v3_*` + Pareto cache `cached_pareto_summary_v1`) serta endpoint `/api/tidb?action=lite_snapshot` berbasis cursor wajib tetap dipertahankan agar refresh dan buka pertama selesai < 1 detik tanpa membekukan UI.
+     2. **Zero Routine Polling (`action=check`)**: DILARANG KERAS menghidupkan kembali interval polling rutin `/api/tidb?action=check` secara periodik saat idle. Sinkronisasi antar-laptop 100% dijalankan secara event-driven oleh WebSocket Firebase (`subscribeToRealtimeSignal`).
+     3. **Isolasi Render Baris (`components/FakturTableRow.tsx`)**: Komponen `FakturTableRow` (`React.memo`) dan `FakturTableBody` wajib terisolasi agar navigasi keyboard, klik baris, atau toggle print tidak memicu re-render ulang seluruh tabel maupun seluruh `Home`.
+     4. **Lazy On-Demand Sub-Tab Fetching**: Penambahan fitur atau sub-tab baru (seperti `SO Cancel Oracle` di `ReportQcView`) DILARANG menambah fetch/query berat saat initial page load utama (`initData`), dan wajib dimuat secara *lazy* saat modul/tab-nya dibuka.

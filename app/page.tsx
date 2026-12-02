@@ -1395,17 +1395,20 @@ export default function Home() {
     [fetchQcOrders]
   );
 
-const handleCancelQcOrder = useCallback(async (soNum: string) => {
-    if (!soNum) return;
+const handleCancelQcOrder = useCallback(async (
+    soNum: string,
+    meta?: { no_do?: string; customer_name?: string; waktu_kirim?: string; total_item?: number; total_qty?: number }
+  ): Promise<boolean> => {
+    if (!soNum) return false;
     const cleanSo = soNum.trim();
-    if (!isSuperAdminUser(currentUser?.name)) {
+    if (!isSuperAdminUser(currentUser?.name) && !isSuperAdminUser(currentUser?.email)) {
       alert("Akses Ditolak: Fitur Cancel by Oracle hanya dapat dilakukan oleh akun Owner (Farhan).");
-      return;
+      return false;
     }
     const confirmed = window.confirm(
-      `Konfirmasi Pembatalan:\n\nApakah Anda yakin ingin membatalkan SO "${cleanSo}" dan mengeluarkannya dari Antrean Report QC karena Cancel by Oracle?`
+      `Konfirmasi Hapus / Cancel by Oracle:\n\nApakah Anda yakin SO "${cleanSo}"${meta?.customer_name ? ` (${meta.customer_name})` : ""} di-cancel oleh Oracle dan ingin dikeluarkan dari Antrean Report QC?`
     );
-    if (!confirmed) return;
+    if (!confirmed) return false;
 
     try {
       // 0ms instant visual optimistic update
@@ -1421,19 +1424,27 @@ const handleCancelQcOrder = useCallback(async (soNum: string) => {
           user_name: currentUser?.name || "Admin",
           user_email: currentUser?.email || "",
           reason: "Cancel by Oracle",
+          no_do: meta?.no_do || "",
+          customer_name: meta?.customer_name || "",
+          waktu_kirim: meta?.waktu_kirim || "",
+          total_item: meta?.total_item || 0,
+          total_qty: meta?.total_qty || 0,
         }),
       });
       const data = await res.json();
       if (data.success) {
-        fetchQcOrders(selectedWarehouseRef.current);
+        fetchQcOrders(selectedWarehouseRef.current, true);
         broadcastRealtimeSignal("fakturs");
+        return true;
       } else {
         alert(`Gagal membatalkan: ${data.error || "Terjadi kesalahan"}`);
-        fetchQcOrders(selectedWarehouseRef.current);
+        fetchQcOrders(selectedWarehouseRef.current, true);
+        return false;
       }
-    } catch (err) {
+    } catch {
       alert("Terjadi kendala jaringan saat menghubungi server.");
-      fetchQcOrders(selectedWarehouseRef.current);
+      fetchQcOrders(selectedWarehouseRef.current, true);
+      return false;
     }
   }, [fetchQcOrders, currentUser]);
 
@@ -2011,15 +2022,21 @@ function sanitizeDuplicateCompositeDocs(docs: FirestoreFakturDoc[]): FirestoreFa
         }
       }
     } else {
-      // Canonical base key (e.g., 28136-1P for ORA) does not exist because legacy bug stripped -1P into 28136__1765462!
-      keysToRemove.add(k);
-      const migrated: FirestoreFakturDoc = {
-        ...d,
-        id: canonicalBaseKey,
-        jenis_transaksi: isOra ? "ORA" : d.jenis_transaksi,
-      };
-      migratedDocs.push(migrated);
-      byKey.set(canonicalBaseKey, migrated);
+      // NEVER strip __<SO> when canonicalBaseKey is not in this partial subset (delta / recent_sync)!
+      // Only repair missing -1P or MAI- prefix while preserving the __<SO> suffix intact.
+      const [, ...soParts] = k.split("__");
+      const soSuffix = soParts.join("__");
+      const repairedKey = soSuffix ? `${canonicalBaseKey}__${soSuffix}` : canonicalBaseKey;
+      if (repairedKey !== k && !byKey.has(repairedKey)) {
+        keysToRemove.add(k);
+        const migrated: FirestoreFakturDoc = {
+          ...d,
+          id: repairedKey,
+          jenis_transaksi: isOra ? "ORA" : d.jenis_transaksi,
+        };
+        migratedDocs.push(migrated);
+        byKey.set(repairedKey, migrated);
+      }
     }
   }
 
@@ -5227,9 +5244,17 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           );
 
           // Zero Collision Guarantee & Multi-Date/SO Isolation:
-          // ONLY allocate a composite __ key if it is a genuinely DIFFERENT SO
+          // 1) If a composite key for this exact SO already exists in memory/DB, stay locked to it!
+          // 2) Otherwise ONLY allocate a composite __ key if it is a genuinely DIFFERENT SO
           // with a different date/month, ensuring the old done-print invoice is preserved intact!
-          if (
+          const knownCompositeKey = incomingSO && incomingSO !== "-" ? `${baseTargetKey}__${incomingSO}` : "";
+          const hasExistingCompositeForSO = Boolean(
+            knownCompositeKey && (invMap.has(knownCompositeKey) || existingStatusMap.has(knownCompositeKey))
+          );
+
+          if (hasExistingCompositeForSO) {
+            targetKey = knownCompositeKey;
+          } else if (
             !isSameSO &&
             !touchedInvoiceInThisUpload.has(baseTargetKey) &&
             incomingSO &&

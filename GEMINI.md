@@ -42,6 +42,10 @@ Setiap kali pengguna meminta perbaikan, optimasi performa, atau fitur baru pada 
    - Setiap SO yang ada di Report QC (menunggu faktur) wajib 100% langsung mengalir masuk ke tab Belum Terprint begitu fakturnya diupload. DILARANG KERAS menandai Done sendiri tanpa user!
    - **Korelasi Faktur Retur & Report QC**: Faktur retur/credit memo (nominal negatif) bukan pesanan baru gudang dan TIDAK PERNAH masuk antrean Report QC. Pengurangan Report QC saat upload HANYA dikurangi oleh faktur penjualan normal yang SO-nya cocok.
 
+9. **DILARANG KERAS Mengubah Arsitektur Kecepatan & Realtime (`LOCKED_RULES.md` Sec 10)**:
+   - Dilarang keras mengubah alur hidrasi kilat `KEY_LITE` + `KEY_ITEMS` IndexedDB, cursor pagination `/api/tidb?action=lite_snapshot` / `paged` (tanpa `OFFSET` ribuan), isolasi render `FakturTableBody` (`components/FakturTableRow.tsx`), maupun `Zero Routine Polling` berbasis Firebase WebSocket (`subscribeToRealtimeSignal`).
+   - Fitur baru atau perbaikan apa pun tidak boleh menambah beban fetch/query saat initial load maupun memperlambat waktu refresh & sinkronisasi real-time.
+
 ## Kewajiban Saat Perbaikan, Optimasi Performa, atau Fitur Baru
    - Selalu baca [`LOCKED_RULES.md`](./LOCKED_RULES.md) sebelum merancang atau menulis perubahan kode pada `lib/parser.ts`, `app/page.tsx`, `lib/firestoreService.ts`, maupun `app/api/tidb/route.ts`.
    - Segala bentuk perubahan terhadap aturan di atas **DILARANG KERAS** dilakukan tanpa izin eksplisit dari pengguna.

@@ -48,6 +48,39 @@ function invalidateCustomersCache() {
   memoryCustomersCache = {};
 }
 
+let cancelledQcTableEnsured = false;
+async function ensureCancelledQcTable(conn: ReturnType<typeof getTiDBClient>) {
+  if (cancelledQcTableEnsured) return;
+  await conn.execute(`
+    CREATE TABLE IF NOT EXISTS cancelled_qc_sos (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      so_number VARCHAR(100) NOT NULL UNIQUE,
+      warehouse VARCHAR(20) NOT NULL,
+      cancelled_by VARCHAR(100) DEFAULT '',
+      reason VARCHAR(255) DEFAULT 'Cancel by Oracle',
+      no_do VARCHAR(100) DEFAULT NULL,
+      customer_name VARCHAR(255) DEFAULT NULL,
+      waktu_kirim VARCHAR(100) DEFAULT NULL,
+      total_item INT DEFAULT 0,
+      total_qty INT DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  const extraCols = [
+    "ALTER TABLE cancelled_qc_sos ADD COLUMN IF NOT EXISTS no_do VARCHAR(100) DEFAULT NULL",
+    "ALTER TABLE cancelled_qc_sos ADD COLUMN IF NOT EXISTS customer_name VARCHAR(255) DEFAULT NULL",
+    "ALTER TABLE cancelled_qc_sos ADD COLUMN IF NOT EXISTS waktu_kirim VARCHAR(100) DEFAULT NULL",
+    "ALTER TABLE cancelled_qc_sos ADD COLUMN IF NOT EXISTS total_item INT DEFAULT 0",
+    "ALTER TABLE cancelled_qc_sos ADD COLUMN IF NOT EXISTS total_qty INT DEFAULT 0",
+  ];
+  for (const ddl of extraCols) {
+    try {
+      await conn.execute(ddl);
+    } catch {}
+  }
+  cancelledQcTableEnsured = true;
+}
+
 function getVersionedCacheHeaders(searchParams: URLSearchParams): Record<string, string> {
   const isFreshReq = searchParams.get("fresh") === "true" || searchParams.has("_t");
   if (isFreshReq) {
@@ -858,6 +891,28 @@ export async function GET(req: Request) {
           }
         : getVersionedCacheHeaders(searchParams);
       return compressedJsonResponse(req, { success: true, count: rows.length, data: rows }, responseHeaders);
+    }
+
+    if (action === "cancelled_qc_sos") {
+      const warehouse = (searchParams.get("warehouse") || "MBI").toUpperCase() === "MAI" ? "MAI" : "MBI";
+      await ensureCancelledQcTable(conn);
+      const rows = (await conn.execute(
+        `SELECT id, so_number, warehouse, cancelled_by, reason, no_do, customer_name, waktu_kirim, total_item, total_qty, created_at
+         FROM cancelled_qc_sos
+         WHERE warehouse = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 500`,
+        [warehouse]
+      )) as Array<Record<string, unknown>>;
+      return compressedJsonResponse(
+        req,
+        { success: true, count: rows.length, data: rows },
+        {
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          "CDN-Cache-Control": "no-store",
+          "Vercel-CDN-Cache-Control": "no-store",
+        }
+      );
     }
 
     // ==========================================
@@ -2514,7 +2569,7 @@ export async function POST(req: Request) {
       return Response.json({ success: true, message: `SO ${so_number} berhasil ditandai ${isDone} oleh ${userName}`, done_by: userName, done_at: nowFormatted });
     }
 
-    // 0. Cancel QC SO (Cancel by Oracle - keluarkan dari antrean Report QC)
+    // 0. Cancel QC SO (Cancel by Oracle - keluarkan dari antrean Report QC & simpan arsipnya)
     if (action === "cancel_qc_so") {
       const so_number = String(body?.so_number || searchParams.get("so_number") || "").trim();
       const warehouse = String(body?.warehouse || searchParams.get("warehouse") || "MBI").toUpperCase() === "MAI" ? "MAI" : "MBI";
@@ -2525,27 +2580,47 @@ export async function POST(req: Request) {
         return Response.json({ success: false, error: "Missing so_number" }, { status: 400 });
       }
 
-      await conn.execute(`
-        CREATE TABLE IF NOT EXISTS cancelled_qc_sos (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          so_number VARCHAR(100) NOT NULL UNIQUE,
-          warehouse VARCHAR(20) NOT NULL,
-          cancelled_by VARCHAR(100) DEFAULT '',
-          reason VARCHAR(255) DEFAULT 'Cancel by Oracle',
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
+      await ensureCancelledQcTable(conn);
+
+      let noDo = String(body?.no_do || "").trim() || null;
+      let customerName = String(body?.customer_name || "").trim() || null;
+      let waktuKirim = String(body?.waktu_kirim || "").trim() || null;
+      let totalItem = Number(body?.total_item || 0) || 0;
+      let totalQty = Number(body?.total_qty || 0) || 0;
+
+      try {
+        const existingQc = (await conn.execute(
+          "SELECT no_do, customer_name, waktu_kirim, total_item, total_qty FROM qc_reports WHERE so_number = ? LIMIT 1",
+          [so_number]
+        )) as Array<Record<string, unknown>>;
+        if (existingQc && existingQc.length > 0) {
+          noDo = noDo || (String(existingQc[0].no_do || "").trim() || null);
+          customerName = customerName || (String(existingQc[0].customer_name || "").trim() || null);
+          waktuKirim = waktuKirim || (String(existingQc[0].waktu_kirim || "").trim() || null);
+          totalItem = totalItem || Number(existingQc[0].total_item || 0) || 0;
+          totalQty = totalQty || Number(existingQc[0].total_qty || 0) || 0;
+        }
+      } catch {}
 
       await conn.execute(
-        `INSERT INTO cancelled_qc_sos (so_number, warehouse, cancelled_by, reason)
-         VALUES (?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE reason = VALUES(reason), cancelled_by = VALUES(cancelled_by)`,
-        [so_number, warehouse, userName, reason]
+        `INSERT INTO cancelled_qc_sos (so_number, warehouse, cancelled_by, reason, no_do, customer_name, waktu_kirim, total_item, total_qty)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           warehouse = VALUES(warehouse),
+           reason = VALUES(reason),
+           cancelled_by = VALUES(cancelled_by),
+           no_do = COALESCE(VALUES(no_do), cancelled_qc_sos.no_do),
+           customer_name = COALESCE(VALUES(customer_name), cancelled_qc_sos.customer_name),
+           waktu_kirim = COALESCE(VALUES(waktu_kirim), cancelled_qc_sos.waktu_kirim),
+           total_item = IF(VALUES(total_item) > 0, VALUES(total_item), cancelled_qc_sos.total_item),
+           total_qty = IF(VALUES(total_qty) > 0, VALUES(total_qty), cancelled_qc_sos.total_qty)`,
+        [so_number, warehouse, userName, reason, noDo, customerName, waktuKirim, totalItem, totalQty]
       );
 
       await conn.execute("DELETE FROM qc_reports WHERE so_number = ?", [so_number]);
       const tableName = warehouse === "MAI" ? "so_checkers_mai" : "so_checkers";
       await conn.execute(`DELETE FROM ${tableName} WHERE so_number = ?`, [so_number]);
+      memoryQcReportsCache = {};
 
       try {
         await conn.execute(
@@ -2556,6 +2631,27 @@ export async function POST(req: Request) {
       } catch {}
 
       return Response.json({ success: true, message: `SO ${so_number} berhasil dibatalkan dari antrean Report QC` });
+    }
+
+    if (action === "restore_qc_so") {
+      const so_number = String(body?.so_number || "").trim();
+      const warehouse = String(body?.warehouse || "MBI").toUpperCase() === "MAI" ? "MAI" : "MBI";
+      const userName = String(body?.user_name || "Admin").trim();
+      if (!so_number) {
+        return Response.json({ success: false, error: "Missing so_number" }, { status: 400 });
+      }
+      await ensureCancelledQcTable(conn);
+      await conn.execute("DELETE FROM cancelled_qc_sos WHERE so_number = ? AND warehouse = ?", [so_number, warehouse]);
+      memoryQcReportsCache = {};
+      lastArchiveSyncTs[`${warehouse}`] = 0;
+      try {
+        await conn.execute(
+          `INSERT INTO activity_logs (user_name, user_email, action_type, module, target_id, details)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [userName, body?.user_email || "", "RESTORE_QC_SO", "REPORT_QC", so_number, `Memulihkan SO #${so_number} (${warehouse}) dari daftar Cancel Oracle`]
+        );
+      } catch {}
+      return Response.json({ success: true, message: `SO ${so_number} dipulihkan dari daftar Cancel Oracle` });
     }
 
     // 0. Log Activity (Audit Trail)
@@ -4068,51 +4164,75 @@ export async function POST(req: Request) {
               fakturs_archive.transaction_date,
               IF(VALUES(transaction_date) IS NOT NULL AND CHAR_LENGTH(VALUES(transaction_date)) > 1, VALUES(transaction_date), fakturs_archive.transaction_date)
             ),
-            kategori = VALUES(kategori),
-            kategori_produk = IF(VALUES(items_json) IS NOT NULL, VALUES(kategori_produk), fakturs_archive.kategori_produk),
+            kategori = IF(
+              LOCATE('__', fakturs_archive.invoice_key) = 0 AND SUBSTRING(fakturs_archive.order_date, 4, 7) <> SUBSTRING(VALUES(order_date), 4, 7) AND CHAR_LENGTH(fakturs_archive.order_date) >= 10 AND CHAR_LENGTH(VALUES(order_date)) >= 10,
+              fakturs_archive.kategori,
+              VALUES(kategori)
+            ),
+            kategori_produk = IF(
+              LOCATE('__', fakturs_archive.invoice_key) = 0 AND SUBSTRING(fakturs_archive.order_date, 4, 7) <> SUBSTRING(VALUES(order_date), 4, 7) AND CHAR_LENGTH(fakturs_archive.order_date) >= 10 AND CHAR_LENGTH(VALUES(order_date)) >= 10,
+              fakturs_archive.kategori_produk,
+              IF(VALUES(items_json) IS NOT NULL, VALUES(kategori_produk), fakturs_archive.kategori_produk)
+            ),
             status_cetak = IF(
-              fakturs_archive.no_sales_order = VALUES(no_sales_order) 
-              AND fakturs_archive.order_date = VALUES(order_date) 
-              AND (
-                fakturs_archive.customer_name = VALUES(customer_name)
-                OR VALUES(customer_name) LIKE _utf8mb4 '%ORANG TUA%' COLLATE utf8mb4_unicode_ci
-                OR VALUES(customer_name) LIKE _utf8mb4 '%EXPORT%' COLLATE utf8mb4_unicode_ci
-                OR VALUES(customer_name) LIKE _utf8mb4 '%PT. ORA%' COLLATE utf8mb4_unicode_ci
-                OR LOCATE(_utf8mb4 '1P' COLLATE utf8mb4_unicode_ci, fakturs_archive.invoice_key) > 0
+              LOCATE('__', fakturs_archive.invoice_key) = 0 AND SUBSTRING(fakturs_archive.order_date, 4, 7) <> SUBSTRING(VALUES(order_date), 4, 7) AND CHAR_LENGTH(fakturs_archive.order_date) >= 10 AND CHAR_LENGTH(VALUES(order_date)) >= 10,
+              fakturs_archive.status_cetak,
+              IF(
+                fakturs_archive.no_sales_order = VALUES(no_sales_order) 
+                AND fakturs_archive.order_date = VALUES(order_date) 
+                AND (
+                  fakturs_archive.customer_name = VALUES(customer_name)
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%ORANG TUA%' COLLATE utf8mb4_unicode_ci
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%EXPORT%' COLLATE utf8mb4_unicode_ci
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%PT. ORA%' COLLATE utf8mb4_unicode_ci
+                  OR LOCATE(_utf8mb4 '1P' COLLATE utf8mb4_unicode_ci, fakturs_archive.invoice_key) > 0
+                )
+                AND fakturs_archive.status_cetak = 1, 
+                1, 
+                VALUES(status_cetak)
               )
-              AND fakturs_archive.status_cetak = 1, 
-              1, 
-              VALUES(status_cetak)
             ),
             printed_at = IF(
-              fakturs_archive.no_sales_order = VALUES(no_sales_order) 
-              AND fakturs_archive.order_date = VALUES(order_date) 
-              AND (
-                fakturs_archive.customer_name = VALUES(customer_name)
-                OR VALUES(customer_name) LIKE _utf8mb4 '%ORANG TUA%' COLLATE utf8mb4_unicode_ci
-                OR VALUES(customer_name) LIKE _utf8mb4 '%EXPORT%' COLLATE utf8mb4_unicode_ci
-                OR VALUES(customer_name) LIKE _utf8mb4 '%PT. ORA%' COLLATE utf8mb4_unicode_ci
-                OR LOCATE(_utf8mb4 '1P' COLLATE utf8mb4_unicode_ci, fakturs_archive.invoice_key) > 0
+              LOCATE('__', fakturs_archive.invoice_key) = 0 AND SUBSTRING(fakturs_archive.order_date, 4, 7) <> SUBSTRING(VALUES(order_date), 4, 7) AND CHAR_LENGTH(fakturs_archive.order_date) >= 10 AND CHAR_LENGTH(VALUES(order_date)) >= 10,
+              fakturs_archive.printed_at,
+              IF(
+                fakturs_archive.no_sales_order = VALUES(no_sales_order) 
+                AND fakturs_archive.order_date = VALUES(order_date) 
+                AND (
+                  fakturs_archive.customer_name = VALUES(customer_name)
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%ORANG TUA%' COLLATE utf8mb4_unicode_ci
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%EXPORT%' COLLATE utf8mb4_unicode_ci
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%PT. ORA%' COLLATE utf8mb4_unicode_ci
+                  OR LOCATE(_utf8mb4 '1P' COLLATE utf8mb4_unicode_ci, fakturs_archive.invoice_key) > 0
+                )
+                AND fakturs_archive.status_cetak = 1, 
+                fakturs_archive.printed_at, 
+                VALUES(printed_at)
               )
-              AND fakturs_archive.status_cetak = 1, 
-              fakturs_archive.printed_at, 
-              VALUES(printed_at)
             ),
             printed_by = IF(
-              fakturs_archive.no_sales_order = VALUES(no_sales_order) 
-              AND fakturs_archive.order_date = VALUES(order_date) 
-              AND (
-                fakturs_archive.customer_name = VALUES(customer_name)
-                OR VALUES(customer_name) LIKE _utf8mb4 '%ORANG TUA%' COLLATE utf8mb4_unicode_ci
-                OR VALUES(customer_name) LIKE _utf8mb4 '%EXPORT%' COLLATE utf8mb4_unicode_ci
-                OR VALUES(customer_name) LIKE _utf8mb4 '%PT. ORA%' COLLATE utf8mb4_unicode_ci
-                OR LOCATE(_utf8mb4 '1P' COLLATE utf8mb4_unicode_ci, fakturs_archive.invoice_key) > 0
+              LOCATE('__', fakturs_archive.invoice_key) = 0 AND SUBSTRING(fakturs_archive.order_date, 4, 7) <> SUBSTRING(VALUES(order_date), 4, 7) AND CHAR_LENGTH(fakturs_archive.order_date) >= 10 AND CHAR_LENGTH(VALUES(order_date)) >= 10,
+              fakturs_archive.printed_by,
+              IF(
+                fakturs_archive.no_sales_order = VALUES(no_sales_order) 
+                AND fakturs_archive.order_date = VALUES(order_date) 
+                AND (
+                  fakturs_archive.customer_name = VALUES(customer_name)
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%ORANG TUA%' COLLATE utf8mb4_unicode_ci
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%EXPORT%' COLLATE utf8mb4_unicode_ci
+                  OR VALUES(customer_name) LIKE _utf8mb4 '%PT. ORA%' COLLATE utf8mb4_unicode_ci
+                  OR LOCATE(_utf8mb4 '1P' COLLATE utf8mb4_unicode_ci, fakturs_archive.invoice_key) > 0
+                )
+                AND fakturs_archive.status_cetak = 1, 
+                fakturs_archive.printed_by, 
+                VALUES(printed_by)
               )
-              AND fakturs_archive.status_cetak = 1, 
-              fakturs_archive.printed_by, 
-              VALUES(printed_by)
             ),
-            total_harga = IF(VALUES(items_json) IS NOT NULL OR VALUES(total_harga) <> 0, VALUES(total_harga), fakturs_archive.total_harga),
+            total_harga = IF(
+              LOCATE('__', fakturs_archive.invoice_key) = 0 AND SUBSTRING(fakturs_archive.order_date, 4, 7) <> SUBSTRING(VALUES(order_date), 4, 7) AND CHAR_LENGTH(fakturs_archive.order_date) >= 10 AND CHAR_LENGTH(VALUES(order_date)) >= 10,
+              fakturs_archive.total_harga,
+              IF(VALUES(items_json) IS NOT NULL OR VALUES(total_harga) <> 0, VALUES(total_harga), fakturs_archive.total_harga)
+            ),
             items_json = IF(
               LOCATE('__', fakturs_archive.invoice_key) = 0 AND SUBSTRING(fakturs_archive.order_date, 4, 7) <> SUBSTRING(VALUES(order_date), 4, 7) AND CHAR_LENGTH(fakturs_archive.order_date) >= 10 AND CHAR_LENGTH(VALUES(order_date)) >= 10,
               fakturs_archive.items_json,
