@@ -13,9 +13,46 @@ export const dynamic = "force-dynamic";
 let memoryQcReportsCache: Record<string, { payload: any; ts: number }> = {};
 let memoryCheckCache: { payload: any; ts: number } | null = null;
 let memoryLiteSnapshotCache: { totalCount: number; maxUpdated: number; jsonStr: string; gzipBuf: Buffer; ts: number } | null = null;
+let memorySnapshotVersion: { val: number; ts: number } | null = null;
 function invalidateFaktursMemoryCache() {
   memoryCheckCache = null;
   memoryLiteSnapshotCache = null;
+}
+async function getStableSnapshotVersion(conn: ReturnType<typeof getTiDBClient>, fallbackMaxUpdated = 0): Promise<number> {
+  const now = Date.now();
+  if (memorySnapshotVersion && now - memorySnapshotVersion.ts < 60000) {
+    return memorySnapshotVersion.val;
+  }
+  try {
+    const rows = (await conn.execute(
+      "SELECT value_text FROM app_settings WHERE key_name = 'faktur_snapshot_version' LIMIT 1;"
+    )) as Array<{ value_text: string | null }>;
+    const parsed = Number(rows[0]?.value_text || 0);
+    if (parsed > 0) {
+      memorySnapshotVersion = { val: parsed, ts: now };
+      return parsed;
+    }
+    const initVal = fallbackMaxUpdated > 0 ? fallbackMaxUpdated : Math.floor(now / 1000);
+    await conn.execute(
+      "INSERT INTO app_settings (key_name, value_text) VALUES ('faktur_snapshot_version', ?) ON DUPLICATE KEY UPDATE value_text = VALUES(value_text);",
+      [String(initVal)]
+    );
+    memorySnapshotVersion = { val: initVal, ts: now };
+    return initVal;
+  } catch {
+    return fallbackMaxUpdated > 0 ? fallbackMaxUpdated : Math.floor(now / 1000);
+  }
+}
+async function bumpSnapshotVersion(conn: ReturnType<typeof getTiDBClient>): Promise<number> {
+  const nextVer = Math.floor(Date.now() / 1000);
+  memorySnapshotVersion = { val: nextVer, ts: Date.now() };
+  try {
+    await conn.execute(
+      "INSERT INTO app_settings (key_name, value_text) VALUES ('faktur_snapshot_version', ?) ON DUPLICATE KEY UPDATE value_text = VALUES(value_text);",
+      [String(nextVer)]
+    );
+  } catch {}
+  return nextVer;
 }
 let memoryCheckersCache: Record<string, { payload: any; ts: number }> = {};
 let memoryCustomersCache: Record<string, { payload: any; ts: number }> = {};
@@ -1531,6 +1568,7 @@ export async function GET(req: Request) {
       }
 
       const isUpToDate = clientCount === totalCount && totalCount > 0 && clientUpdated > 0 && clientUpdated >= maxUpdated;
+      const snapshotVersion = await getStableSnapshotVersion(conn, maxUpdated);
 
       return compressedJsonResponse(
         req,
@@ -1539,6 +1577,7 @@ export async function GET(req: Request) {
           upToDate: isUpToDate,
           totalCount,
           maxUpdated,
+          snapshotVersion,
         },
         {
           "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -2042,8 +2081,11 @@ export async function GET(req: Request) {
       const versionParam = (searchParams.get("_v") || "").trim();
       const hasVersionTag = Boolean(versionParam && versionParam !== "0");
       const snapshotCacheControl = hasVersionTag
-        ? "public, max-age=15, s-maxage=60, stale-while-revalidate=300"
+        ? "public, max-age=30, s-maxage=3600, stale-while-revalidate=86400"
         : "private, no-cache, no-store, must-revalidate";
+      const snapshotCdnControl = hasVersionTag
+        ? "public, s-maxage=3600, stale-while-revalidate=86400"
+        : "no-store";
       const now = Date.now();
       let totalCount = 0;
       let maxUpdated = 0;
@@ -2081,6 +2123,8 @@ export async function GET(req: Request) {
               "Content-Encoding": "gzip",
               "Vary": "Accept-Encoding",
               "Cache-Control": snapshotCacheControl,
+              "CDN-Cache-Control": snapshotCdnControl,
+              "Vercel-CDN-Cache-Control": snapshotCdnControl,
               "ETag": etag,
             },
           });
@@ -2090,6 +2134,8 @@ export async function GET(req: Request) {
           headers: {
             "Content-Type": "application/json",
             "Cache-Control": snapshotCacheControl,
+            "CDN-Cache-Control": snapshotCdnControl,
+            "Vercel-CDN-Cache-Control": snapshotCdnControl,
             "ETag": etag,
           },
         });
@@ -2216,6 +2262,8 @@ export async function GET(req: Request) {
             "Content-Encoding": "gzip",
             "Vary": "Accept-Encoding",
             "Cache-Control": snapshotCacheControl,
+            "CDN-Cache-Control": snapshotCdnControl,
+            "Vercel-CDN-Cache-Control": snapshotCdnControl,
             "ETag": etag,
           },
         });
@@ -2225,6 +2273,8 @@ export async function GET(req: Request) {
         headers: {
           "Content-Type": "application/json",
           "Cache-Control": snapshotCacheControl,
+          "CDN-Cache-Control": snapshotCdnControl,
+          "Vercel-CDN-Cache-Control": snapshotCdnControl,
           "ETag": etag,
         },
       });
@@ -4260,6 +4310,7 @@ export async function POST(req: Request) {
       }
 
       invalidateFaktursMemoryCache();
+      await bumpSnapshotVersion(conn);
       return Response.json({ success: true, count: fakturs.length, processed: fakturs.length });
     }
 
@@ -4298,6 +4349,10 @@ export async function POST(req: Request) {
         );
       }
       invalidateFaktursMemoryCache();
+      // Hanya ubah snapshotVersion CDN jika ada unprint manual (Done Print bersifat kumulatif via Firestore + delta, jadi CDN tetap HIT!)
+      if (isPrinted === 0) {
+        await bumpSnapshotVersion(conn);
+      }
 
       return Response.json({ success: true, updated: keys.length });
     }
@@ -4666,6 +4721,7 @@ export async function POST(req: Request) {
       }
 
       invalidateFaktursMemoryCache();
+      await bumpSnapshotVersion(conn);
       return Response.json({
         success: true,
         deletedDuplicates: keysToDelete.length,
@@ -4681,6 +4737,7 @@ export async function POST(req: Request) {
         await conn.execute("DELETE FROM fakturs_archive;");
       }
       invalidateFaktursMemoryCache();
+      await bumpSnapshotVersion(conn);
       return Response.json({
         success: true,
         message: "Seluruh data fakturs_archive di TiDB berhasil dihapus.",

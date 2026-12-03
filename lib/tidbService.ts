@@ -287,14 +287,14 @@ export function syncPrintStatusToTiDBBackground(
   }, 100);
 }
 
-let activeCheckPromise: Promise<{ upToDate: boolean; totalCount: number; maxUpdated: number } | null> | null = null;
+let activeCheckPromise: Promise<{ upToDate: boolean; totalCount: number; maxUpdated: number; snapshotVersion?: number } | null> | null = null;
 let lastCheckTime = 0;
-let lastCheckResult: { upToDate: boolean; totalCount: number; maxUpdated: number } | null = null;
+let lastCheckResult: { upToDate: boolean; totalCount: number; maxUpdated: number; snapshotVersion?: number } | null = null;
 
 export async function checkTiDBUpdates(
   clientCount: number,
   clientUpdated: number
-): Promise<{ upToDate: boolean; totalCount: number; maxUpdated: number } | null> {
+): Promise<{ upToDate: boolean; totalCount: number; maxUpdated: number; snapshotVersion?: number } | null> {
   const now = Date.now();
   // Ultra-fast deduplication window (< 1.2s instead of slow 5s throttle)
   if (lastCheckResult && now - lastCheckTime < 1200) {
@@ -312,11 +312,13 @@ export async function checkTiDBUpdates(
       if (data.success) {
         const totalCount = Number(data.totalCount || 0);
         const maxUpdated = Number(data.maxUpdated || 0);
+        const snapshotVersion = Number(data.snapshotVersion || maxUpdated || 0);
         const isUpToDate = clientCount === totalCount && totalCount > 0 && clientUpdated > 0 && clientUpdated >= maxUpdated;
         const result = {
           upToDate: isUpToDate,
           totalCount,
           maxUpdated,
+          snapshotVersion,
         };
         lastCheckTime = Date.now();
         lastCheckResult = result;

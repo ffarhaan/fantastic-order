@@ -620,6 +620,7 @@ function HomeContent() {
   const [printedByMap, setPrintedByMap] = useState<Record<string, string>>({});
   const [invoiceProgression, setInvoiceProgression] = useState<InvoiceProgression | null>(null);
   const [expandedInvoices, setExpandedInvoices] = useState<Set<string>>(new Set());
+  const expandedInvoicesRef = useRef<Set<string>>(new Set());
   const [dragOver, setDragOver] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
@@ -1125,6 +1126,7 @@ function HomeContent() {
       setPrintedByMap({});
       setInvoiceProgression(null);
       setUploadNotification(null);
+      expandedInvoicesRef.current = new Set();
       setExpandedInvoices(new Set());
       setPage(0);
       showToast("✓ Seluruh data faktur berhasil dihapus total (0) di semua perangkat secara real-time.");
@@ -1691,12 +1693,8 @@ const handleCancelQcOrder = useCallback(async (
         }
       }
 
-      // Instant 0ms merge into React State: langsung tampil di Report QC & header counter
+      // Instant 0ms merge into React State: langsung tampil di Report QC & header counter (0 B kuota Vercel)
       setQcOrders((prev) => mergeQcItems(prev, [newItem]));
-
-      // Background persist to TiDB
-      const versionTag = Math.floor(Number(orderData.completedAt || Date.now()) / 5000);
-      fetchQcOrders(selectedWarehouseRef.current, false, versionTag);
     };
 
     // 4. Direct Real-Time WebSocket Listener ke DO Checker Firebase RTDB (MBI & MAI) (Instant <100ms, 0 RU TiDB)
@@ -2409,7 +2407,8 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         isPeerSyncingRef.current = true;
         try {
           const check = await checkTiDBUpdates(0, 0);
-          const retryRes = (await fetchFaktursLiteFromTiDB(check?.maxUpdated)) || (await fetchFaktursFromTiDB(check?.maxUpdated));
+          const cdnTag = check?.snapshotVersion || check?.maxUpdated;
+          const retryRes = (await fetchFaktursLiteFromTiDB(cdnTag)) || (await fetchFaktursFromTiDB(cdnTag));
           if (retryRes && retryRes.fakturs && retryRes.fakturs.length > 0 && !isUploadingRef.current) {
             const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], retryRes.fakturs);
             currentFakturDocsRef.current = merged;
@@ -2767,10 +2766,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             }, 250);
           };
 
+          const cdnVersionTag = check?.snapshotVersion || check?.maxUpdated;
+
           // If `/api/tidb?action=check` already confirms local cache is up-to-date (or only differs by <= 5 sanitized ghost rows), skip delta/reconcile!
           if (check && check.upToDate && (clientCount >= check.totalCount || (alreadyReconciledInit && clientCount >= check.totalCount - 5))) {
             if (isMounted) setLoading(false);
-            scheduleStage2ItemsHydration(check?.maxUpdated);
+            scheduleStage2ItemsHydration(cdnVersionTag);
             return;
           }
           // Client already has local IndexedDB cache: fetch lightweight delta ONLY when server has newer updates
@@ -2848,18 +2849,40 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           const stillMissingRows = Boolean(check && check.totalCount > 0 && currentLen < (check.totalCount - 500));
           if (!stillMissingRows) {
             if (isMounted) setLoading(false);
-            scheduleStage2ItemsHydration(check?.maxUpdated);
+            scheduleStage2ItemsHydration(cdnVersionTag);
             return;
           }
         }
 
+        const coldCdnVersionTag = check?.snapshotVersion || check?.maxUpdated;
+
         // Cold start (completely 0 local docs or large desync):
-        // Stage 1 (~1s): Fetch lightweight headers + unprinted items via lite_snapshot immediately, with progressive hydration fallback
-        const liteResult = await fetchFaktursLiteFromTiDB(check?.maxUpdated);
+        // Stage 1 (~1s): Fetch lightweight headers + unprinted items via CDN-cached lite_snapshot IN PARALLEL with Firestore live print keys
+        // so any invoice marked Done Print AFTER the CDN snapshot was cached NEVER flashes in Belum Terprint!
+        const [liteResult, livePrintResult] = await Promise.all([
+          fetchFaktursLiteFromTiDB(coldCdnVersionTag),
+          fetchAllLivePrintKeys().catch(() => null),
+        ]);
+        if (livePrintResult && livePrintResult.printedKeys && livePrintResult.printedKeys.size > 0) {
+          const mergedInitPrinted = new Set([
+            ...Array.from(printedInvoicesRef.current || []),
+            ...Array.from(livePrintResult.printedKeys),
+          ]);
+          const mergedInitAt = { ...(printedAtMapRef.current || {}), ...(livePrintResult.printedAtMap || {}) };
+          const mergedInitBy = { ...(printedByMapRef.current || {}), ...(livePrintResult.printedByMap || {}) };
+          printedInvoicesRef.current = mergedInitPrinted;
+          printedAtMapRef.current = mergedInitAt;
+          printedByMapRef.current = mergedInitBy;
+          if (isMounted) {
+            setPrintedInvoices(mergedInitPrinted);
+            setPrintedAtMap(mergedInitAt);
+            setPrintedByMap(mergedInitBy);
+          }
+        }
         let lastProgressTick = 0;
         const initialArchiveResult =
           liteResult ||
-          (await fetchFaktursFromTiDB(check?.maxUpdated, (partialDocs, total) => {
+          (await fetchFaktursFromTiDB(coldCdnVersionTag, (partialDocs, total) => {
             if (!isMounted || isUploadingRef.current) return;
             const now = Date.now();
             if (now - lastProgressTick > 500 || partialDocs.length >= total) {
@@ -2894,9 +2917,16 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           if (isUploadingRef.current) return;
           initialArchiveFailedRef.current = false;
           setIsArchiveReady(true);
-          const merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], initialArchiveResult.fakturs);
+          let merged = mergeKumulatifDocs(currentFakturDocsRef.current || [], initialArchiveResult.fakturs);
+          // If CDN snapshot was slightly older than TiDB's latest Done Print / upload, fetch lightweight <2KB delta immediately
+          if (liteResult && check && check.maxUpdated > (initialArchiveResult.maxUpdated || 0)) {
+            const catchupDelta = await fetchTiDBDelta(initialArchiveResult.maxUpdated || 0).catch(() => null);
+            if (catchupDelta && catchupDelta.length > 0) {
+              merged = mergeKumulatifDocs(merged, catchupDelta);
+            }
+          }
           currentFakturDocsRef.current = merged;
-          clientUpdatedRef.current = initialArchiveResult.maxUpdated;
+          clientUpdatedRef.current = Math.max(initialArchiveResult.maxUpdated || 0, check?.maxUpdated || 0);
           if (check) {
             lastReconciledMetaRef.current = {
               totalCount: check.totalCount,
@@ -2940,12 +2970,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
               .catch(() => {});
           }
 
-          // Stage 2 (Non-blocking background): Quietly hydrate full items_json for Pareto & historical expands
+          // Stage 2 (Non-blocking background): Quietly hydrate full items_json for Pareto & historical expands using CDN-cached snapshotVersion
           if (liteResult) {
             setTimeout(async () => {
               if (!isMounted || isUploadingRef.current) return;
               try {
-                const fullRes = await fetchFaktursFromTiDB(check?.maxUpdated);
+                const fullRes = await fetchFaktursFromTiDB(coldCdnVersionTag);
                 if (!isMounted || isUploadingRef.current || !fullRes || !fullRes.fakturs || fullRes.fakturs.length === 0) return;
                 const hydratedMerged = mergeKumulatifDocs(currentFakturDocsRef.current || [], fullRes.fakturs);
                 currentFakturDocsRef.current = hydratedMerged;
@@ -3240,6 +3270,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       setPrintedByMap({});
       setInvoiceProgression(null);
       setUploadNotification(null);
+      expandedInvoicesRef.current = new Set();
       setExpandedInvoices(new Set());
       setPage(0);
       setLoading(false);
@@ -3653,22 +3684,21 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
   const fetchingSingleKeyRef = useRef<Set<string>>(new Set());
   const toggleExpand = useCallback((key: string) => {
-    let shouldHydrate = false;
-    setExpandedInvoices((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-        shouldHydrate = true;
-      }
-      return next;
-    });
+    const wasExpanded = expandedInvoicesRef.current.has(key);
+    const next = new Set(expandedInvoicesRef.current);
+    if (wasExpanded) {
+      next.delete(key);
+    } else {
+      next.add(key);
+    }
+    expandedInvoicesRef.current = next;
+    setExpandedInvoices(next);
 
+    const shouldHydrate = !wasExpanded;
     if (shouldHydrate && !key.startsWith("QC-") && !fetchingSingleKeyRef.current.has(key)) {
       const curDocs = currentFakturDocsRef.current || [];
       const targetDoc = curDocs.find((d) => getAuthoritativeDocKey(d) === key || d.id === key) as any;
-      if (targetDoc && targetDoc.items_pending && (!targetDoc.extra?.items || targetDoc.extra.items.length === 0)) {
+      if (targetDoc && (targetDoc.items_pending || targetDoc.extra?.items_pending) && (!targetDoc.extra?.items || targetDoc.extra.items.length === 0)) {
         fetchingSingleKeyRef.current.add(key);
         fetchSingleFakturByKey(key)
           .then((freshDoc) => {

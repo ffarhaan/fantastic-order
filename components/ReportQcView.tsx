@@ -3,7 +3,6 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { QcCatatanBarangEntry } from "@/lib/qcParser";
 import { isSuperAdminUser } from "@/lib/firestoreService";
-import { subscribeToDoCheckerLive } from "@/lib/doCheckerService";
 
 export interface SoDetail {
   customerName: string;
@@ -672,30 +671,18 @@ export default function ReportQcView({
     }
   };
 
-  // Realtime Live WebSocket Listener: Langsung masuk DETIK ITU JUGA saat checker selesai di DO Checker
+  // Realtime Live WebSocket Listener: Order baru masuk 0ms lewat app/page.tsx handleDoCheckerOrder (0 B kuota Vercel)
   useEffect(() => {
     // 1. Initial quiet fetch saat antrean Report QC dibuka (tanpa toast spam & menggunakan cache CDN)
     onRefreshQc(false);
 
-    let liveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-    // 2. Direct Real-Time WebSocket Listener ke Firebase RTDB DO Checker (<1s via WebSocket, di-debounce agar hemat kuota)
-    const unsub = subscribeToDoCheckerLive((orderData) => {
-      if (liveDebounceTimer) clearTimeout(liveDebounceTimer);
-      const versionTag = Math.floor(Number(orderData?.completedAt || Date.now()) / 5000);
-      liveDebounceTimer = setTimeout(() => {
-        onRefreshQc(false, versionTag);
-      }, 800);
-    }, warehouse);
-
-    // 3. Fallback heartbeat konservatif (5 menit) karena WebSocket RTDB + Firestore sudah aktif real-time
+    // 2. Fallback heartbeat konservatif (5 menit) karena WebSocket RTDB + Firestore sudah aktif real-time
     const fallbackInterval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       onRefreshQc(false);
     }, 300000);
 
     return () => {
-      unsub();
-      if (liveDebounceTimer) clearTimeout(liveDebounceTimer);
       clearInterval(fallbackInterval);
     };
   }, [onRefreshQc]);
