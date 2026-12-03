@@ -809,15 +809,19 @@ export async function GET(req: Request) {
                         if (notedRows.length > 0) {
                           const archSig = crypto.createHash("md5").update(JSON.stringify(notedRows)).digest("hex");
                           if (isFresh || lastArchiveSyncSig[warehouse] !== archSig) {
-                            const placeholders = notedRows.map(() => "(?, ?, ?, ?)").join(", ");
-                            await conn.execute(
-                              `INSERT INTO qc_reports (warehouse, so_number, barang_catatan, noted_items)
-                               VALUES ${placeholders}
-                               ON DUPLICATE KEY UPDATE
-                                 barang_catatan = VALUES(barang_catatan),
-                                 noted_items = VALUES(noted_items)`,
-                              notedRows.flat()
-                            );
+                            const NOTE_BATCH = 200;
+                            for (let b = 0; b < notedRows.length; b += NOTE_BATCH) {
+                              const chunk = notedRows.slice(b, b + NOTE_BATCH);
+                              const placeholders = chunk.map(() => "(?, ?, ?, ?)").join(", ");
+                              await conn.execute(
+                                `INSERT INTO qc_reports (warehouse, so_number, barang_catatan, noted_items)
+                                 VALUES ${placeholders}
+                                 ON DUPLICATE KEY UPDATE
+                                   barang_catatan = VALUES(barang_catatan),
+                                   noted_items = VALUES(noted_items)`,
+                                chunk.flat()
+                              );
+                            }
                             lastArchiveSyncSig[warehouse] = archSig;
                           }
                         }

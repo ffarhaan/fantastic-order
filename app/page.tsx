@@ -2753,8 +2753,8 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             }, 250);
           };
 
-          // If `/api/tidb?action=check` already confirms local cache is up-to-date (or only differs by already-sanitized ghost rows), skip delta/reconcile!
-          if (check && check.upToDate && (clientCount >= check.totalCount || (alreadyReconciledInit && clientCount >= check.totalCount - 50))) {
+          // If `/api/tidb?action=check` already confirms local cache is up-to-date (or only differs by <= 5 sanitized ghost rows), skip delta/reconcile!
+          if (check && check.upToDate && (clientCount >= check.totalCount || (alreadyReconciledInit && clientCount >= check.totalCount - 5))) {
             if (isMounted) setLoading(false);
             scheduleStage2ItemsHydration(check?.maxUpdated);
             return;
@@ -2792,7 +2792,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             }
           }
           let currentLen = currentFakturDocsRef.current?.length || 0;
-          if (check && check.totalCount > 0 && currentLen < check.totalCount && !(alreadyReconciledInit && currentLen >= check.totalCount - 50)) {
+          if (check && check.totalCount > 0 && currentLen < check.totalCount && !(alreadyReconciledInit && currentLen >= check.totalCount - 5)) {
             const reconciled = await reconcileMissingFromTiDB(currentFakturDocsRef.current || []);
             if (!isMounted || isUploadingRef.current) return;
             lastReconciledMetaRef.current = {
@@ -5860,19 +5860,38 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
         // 7B. Commit 100% of dirty/new invoices to TiDB in parallel without blocking UI or peers!
         if (dirtyUploadedDocs.length > 0) {
+          const isLargeDbSync = dirtyUploadedDocs.length > 500;
+          const preventTabCloseDuringSync = (ev: BeforeUnloadEvent) => {
+            ev.preventDefault();
+            ev.returnValue = "";
+          };
+          if (typeof window !== "undefined") {
+            window.addEventListener("beforeunload", preventTabCloseDuringSync);
+          }
+          const releaseBeforeUnload = () => {
+            if (typeof window !== "undefined") {
+              window.removeEventListener("beforeunload", preventTabCloseDuringSync);
+            }
+          };
+
           syncFaktursToTiDB(dirtyUploadedDocs, (done, total) => {
             if (total > 500) {
               showToast(`💾 Menyimpan ke database: ${done} / ${total} faktur (${Math.round((done / total) * 100)}%)...`);
             }
           })
             .then(() => {
+              releaseBeforeUnload();
               for (const d of dirtyUploadedDocs) {
                 const k = getAuthoritativeDocKey(d);
                 if (k) unsyncedTiDBKeysSet.delete(k);
               }
               broadcastRealtimeSignal("fakturs", deviceIdRef.current);
+              if (isLargeDbSync) {
+                showToast(`✓ Seluruh ${dirtyUploadedDocs.length} faktur selesai tersimpan permanen di server!`);
+              }
             })
             .catch((dbErr) => {
+              releaseBeforeUnload();
               for (const d of dirtyUploadedDocs) {
                 const k = getAuthoritativeDocKey(d);
                 if (k) unsyncedTiDBKeysSet.add(k);
