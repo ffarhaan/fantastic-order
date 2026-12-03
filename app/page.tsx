@@ -511,7 +511,21 @@ function dbRowsToFakturRecords(
   return { records, printedSet, printedAtMap, printedByMap };
 }
 
+const IS_APP_MAINTENANCE = true;
+
 export default function Home() {
+  if (IS_APP_MAINTENANCE) {
+    return (
+      <MaintenanceScreen
+        pageName="Fantastic Order (MBI & MAI)"
+        targetTime="16.50 WIB"
+      />
+    );
+  }
+  return <HomeContent />;
+}
+
+function HomeContent() {
   const [records, setRecords] = useState<FakturRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [isArchiveReady, setIsArchiveReady] = useState(false);

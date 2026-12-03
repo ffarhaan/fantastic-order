@@ -63,14 +63,14 @@ interface ReturnProductItem {
   note: string;
 }
 
-const IS_KOMPLAIN_MAINTENANCE = false;
+const IS_KOMPLAIN_MAINTENANCE = true;
 
 export default function KomplainPage() {
   if (IS_KOMPLAIN_MAINTENANCE) {
     return (
       <MaintenanceScreen
         pageName="Layanan Pengajuan Komplain & Retur"
-        targetTime="Segera Kembali"
+        targetTime="16.50 WIB"
       />
     );
   }
