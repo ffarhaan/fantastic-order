@@ -511,7 +511,7 @@ function dbRowsToFakturRecords(
   return { records, printedSet, printedAtMap, printedByMap };
 }
 
-const IS_APP_MAINTENANCE = true;
+const IS_APP_MAINTENANCE = false;
 
 export default function Home() {
   if (IS_APP_MAINTENANCE) {
