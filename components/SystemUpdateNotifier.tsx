@@ -10,6 +10,8 @@ export default function SystemUpdateNotifier() {
   const [countdown, setCountdown] = useState<number>(15);
   const [isAutoReloadPaused, setIsAutoReloadPaused] = useState(true);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+  const switchTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const lastNotifiedBuildIdRef = useRef<string>("");
 
   // Synthesized soft chime using Web Audio API (no external asset needed)
   const playChime = useCallback(() => {
@@ -48,11 +50,17 @@ export default function SystemUpdateNotifier() {
     if (updateInfo?.buildId) {
       try {
         sessionStorage.setItem(`dismissed_update_${updateInfo.buildId}`, "true");
+        localStorage.setItem(`dismissed_update_${updateInfo.buildId}`, "true");
       } catch {}
     }
   }, [updateInfo?.buildId]);
 
   useEffect(() => {
+    // Jangan pernah memicu notifikasi deploy Vercel saat berjalan di localhost / 127.0.0.1
+    if (typeof window !== "undefined" && /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname)) {
+      return;
+    }
+
     const clientBuildId =
       process.env.NEXT_PUBLIC_APP_BUILD_ID ||
       (typeof window !== "undefined" && (window as unknown as { __NEXT_DATA__?: { buildId?: string } }).__NEXT_DATA__?.buildId) ||
@@ -61,25 +69,41 @@ export default function SystemUpdateNotifier() {
     if (!clientBuildId) return;
 
     const unsub = subscribeToSystemUpdate(clientBuildId, (payload) => {
+      if (!payload?.buildId) return;
+      // Cegah notifikasi & chime terpanggil ulang saat dokumen realtime_signals berubah oleh aktivitas upload/print faktur
+      if (lastNotifiedBuildIdRef.current === payload.buildId) return;
       try {
-        if (sessionStorage.getItem(`dismissed_update_${payload.buildId}`) === "true") {
+        if (
+          sessionStorage.getItem(`dismissed_update_${payload.buildId}`) === "true" ||
+          localStorage.getItem(`dismissed_update_${payload.buildId}`) === "true"
+        ) {
           return;
         }
       } catch {}
 
+      lastNotifiedBuildIdRef.current = payload.buildId;
+      if (switchTimerRef.current) {
+        clearTimeout(switchTimerRef.current);
+      }
+
       // Tunggu 20 detik agar Vercel deployment selesai switch traffic secara mulus tanpa spam polling API
-      const switchTimer = setTimeout(() => {
+      switchTimerRef.current = setTimeout(() => {
+        switchTimerRef.current = null;
         setUpdateInfo(payload);
         setIsDismissed(false);
         setCountdown(15);
         setIsAutoReloadPaused(true);
         playChime();
       }, 20000);
-
-      return () => clearTimeout(switchTimer);
     });
 
-    return () => unsub();
+    return () => {
+      unsub();
+      if (switchTimerRef.current) {
+        clearTimeout(switchTimerRef.current);
+        switchTimerRef.current = null;
+      }
+    };
   }, [playChime]);
 
   // Countdown timer for auto-refresh
