@@ -221,6 +221,41 @@ interface CustomersViewProps {
   initialTab?: CustomerTabKey;
 }
 
+function parseMasterCustomerPayload(json: any): MasterCustomerDataset | null {
+  if (!json || !json.tabs) return null;
+  if (!json.cols) return json as MasterCustomerDataset;
+
+  const unpack = (list: any[], tabName: string): CustomerRow[] => {
+    if (!Array.isArray(list)) return [];
+    if (list.length > 0 && Array.isArray(list[0])) {
+      return list.map((tuple, i) => tupleToCustomerRow(tuple, tabName, i));
+    }
+    return list as CustomerRow[];
+  };
+
+  return {
+    version: json.version || "2.1",
+    generatedAt: json.generatedAt || new Date().toISOString(),
+    dashboard: json.dashboard || [],
+    counts: json.counts || {
+      mbi: 3617,
+      mai: 4540,
+      gabungan: 8157,
+      double: 3280,
+      singleMbi: 337,
+      singleMai: 1275,
+    },
+    tabs: {
+      mbi: unpack(json.tabs.mbi, "MASTER CUSTOMER MBI"),
+      mai: unpack(json.tabs.mai, "MASTER CUSTOMER MAI"),
+      gabungan: unpack(json.tabs.gabungan, "CUSTOMER MAI & MBI (pisah)"),
+      double: unpack(json.tabs.double, "CUSTOMER DOUBLE MAI & MBI"),
+      singleMbi: unpack(json.tabs.singleMbi, "SINGLE MBI"),
+      singleMai: unpack(json.tabs.singleMai, "SINGLE MAI"),
+    },
+  };
+}
+
 export default function CustomersView({
   onSelectCustomerForFilter,
   currentUser,
@@ -307,66 +342,46 @@ export default function CustomersView({
     setPage(0);
   }, [debouncedSearch, statusFilter, remarksFilter, licenseFilter, activeTab, pageSize]);
 
-  // 1. Initial Load: IndexedDB First (< 15ms) + Background CDN Fetch
+  // 1. Initial Load: IndexedDB First (< 15ms) + Static CDN Fetch (0 B Fast Origin Transfer)
   useEffect(() => {
     let isMounted = true;
+    let currentSig = "";
+    let lastSignalTs = 0;
+
+    async function fetchCompactCustomerDataset(): Promise<MasterCustomerDataset | null> {
+      try {
+        const staticRes = await fetch("/data/master_customers_compact.json");
+        if (staticRes.ok) {
+          const parsed = parseMasterCustomerPayload(await staticRes.json());
+          if (parsed) return parsed;
+        }
+      } catch {}
+      const apiRes = await fetch("/api/tidb?action=customers&all=1");
+      if (!apiRes.ok) return null;
+      return parseMasterCustomerPayload(await apiRes.json());
+    }
 
     async function loadData() {
       // Step A: Hydrate from IndexedDB immediately (0ms network cost!)
       const cached = await getCachedMasterCustomers();
       if (cached && isMounted) {
+        currentSig = `${cached.version || ""}_${cached.generatedAt || ""}`;
         setDataset(cached);
         setLoading(false);
       }
 
-      // Step B: Fetch fresh compact dataset in background from Edge CDN
+      // Step B: Fetch fresh compact dataset in background from Static CDN (fallback API)
       try {
         if (!cached) setLoading(true);
         else setSyncingBackground(true);
 
-        const res = await fetch("/api/tidb?action=customers&all=1");
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && json.tabs) {
-            let parsedDataset: MasterCustomerDataset;
-            if (json.cols && json.tabs) {
-              const unpack = (list: any[], tabName: string): CustomerRow[] => {
-                if (!Array.isArray(list)) return [];
-                if (list.length > 0 && Array.isArray(list[0])) {
-                  return list.map((tuple, i) => tupleToCustomerRow(tuple, tabName, i));
-                }
-                return list as CustomerRow[];
-              };
-
-              parsedDataset = {
-                version: json.version || "2.1",
-                generatedAt: json.generatedAt || new Date().toISOString(),
-                dashboard: json.dashboard || [],
-                counts: json.counts || {
-                  mbi: 3617,
-                  mai: 4540,
-                  gabungan: 8157,
-                  double: 3280,
-                  singleMbi: 337,
-                  singleMai: 1275,
-                },
-                tabs: {
-                  mbi: unpack(json.tabs.mbi, "MASTER CUSTOMER MBI"),
-                  mai: unpack(json.tabs.mai, "MASTER CUSTOMER MAI"),
-                  gabungan: unpack(json.tabs.gabungan, "CUSTOMER MAI & MBI (pisah)"),
-                  double: unpack(json.tabs.double, "CUSTOMER DOUBLE MAI & MBI"),
-                  singleMbi: unpack(json.tabs.singleMbi, "SINGLE MBI"),
-                  singleMai: unpack(json.tabs.singleMai, "SINGLE MAI"),
-                },
-              };
-            } else {
-              parsedDataset = json as MasterCustomerDataset;
-            }
-
-            if (isMounted) {
-              setDataset(parsedDataset);
-              await saveCachedMasterCustomers(parsedDataset);
-            }
+        const parsedDataset = await fetchCompactCustomerDataset();
+        if (parsedDataset && isMounted) {
+          const nextSig = `${parsedDataset.version || ""}_${parsedDataset.generatedAt || ""}`;
+          if (nextSig !== currentSig || !cached) {
+            currentSig = nextSig;
+            setDataset(parsedDataset);
+            await saveCachedMasterCustomers(parsedDataset);
           }
         }
       } catch (err) {
@@ -383,13 +398,17 @@ export default function CustomersView({
 
     // Step C: Listen to Realtime Broadcast Signal (No focus listener!)
     const unsub = subscribeToRealtimeSignal("customers", async () => {
+      const now = Date.now();
+      if (now - lastSignalTs < 10000) return;
+      lastSignalTs = now;
       try {
-        const res = await fetch("/api/tidb?action=customers&all=1");
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && json.tabs && isMounted) {
-            setDataset(json);
-            await saveCachedMasterCustomers(json);
+        const parsedDataset = await fetchCompactCustomerDataset();
+        if (parsedDataset && isMounted) {
+          const nextSig = `${parsedDataset.version || ""}_${parsedDataset.generatedAt || ""}`;
+          if (nextSig !== currentSig) {
+            currentSig = nextSig;
+            setDataset(parsedDataset);
+            await saveCachedMasterCustomers(parsedDataset);
           }
         }
       } catch {}

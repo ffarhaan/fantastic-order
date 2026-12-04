@@ -937,11 +937,18 @@ export async function GET(req: Request) {
          ORDER BY updated_at DESC`,
         [warehouse]
       )) as Array<{ so_number: string; noted_items: string | null }>;
+      const vParam = (searchParams.get("_v") || "").trim();
       const responseHeaders = isFresh
         ? {
             "Cache-Control": "no-store, no-cache, must-revalidate",
             "CDN-Cache-Control": "no-store",
             "Vercel-CDN-Cache-Control": "no-store",
+          }
+        : vParam && vParam !== "0"
+        ? {
+            "Cache-Control": "public, max-age=300, stale-while-revalidate=600",
+            "CDN-Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
+            "Vercel-CDN-Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
           }
         : getVersionedCacheHeaders(searchParams);
       return compressedJsonResponse(req, { success: true, count: rows.length, data: rows }, responseHeaders);

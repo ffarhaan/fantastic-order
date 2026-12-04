@@ -1371,10 +1371,10 @@ function HomeContent() {
   const fetchingQcRef = useRef<Record<string, boolean>>({});
   const lastQcErrToastRef = useRef<number>(0);
   const lastQcFetchTsRef = useRef<Record<string, number>>({});
-  const fetchQcOrders = useCallback(async (wh: "MBI" | "MAI", fresh = false, versionTag?: string | number) => {
+  const fetchQcOrders = useCallback(async (wh: "MBI" | "MAI", fresh = false, versionTag?: string | number, minQuietGapMs = 2000) => {
     const nowTs = Date.now();
     if (!fresh && fetchingQcRef.current[wh]) return;
-    if (!fresh && !versionTag && nowTs - (lastQcFetchTsRef.current[wh] || 0) < 2000) return;
+    if (!fresh && !versionTag && nowTs - (lastQcFetchTsRef.current[wh] || 0) < minQuietGapMs) return;
     fetchingQcRef.current[wh] = true;
     try {
       const vParam = !fresh && versionTag ? `&_v=${encodeURIComponent(String(versionTag))}` : "";
@@ -2326,7 +2326,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
       // 3. Centralized Parity Reconciler: when triggered by a peer signal (forceSync) and local count still lags or leads TiDB,
       // reconcile immediately (<20KB) so every connected device converges to 100% identical counts,
-      // while guarding against repeating identical server states in a loop when client sanitizes ghost rows!
+      // while guarding against repeating identical server states or sanitized ghost-row offsets in a loop on Done Print!
       if (forceSync) {
         const afterLen = currentFakturDocsRef.current?.length || 0;
         const serverCheck = await checkTiDBUpdates(afterLen, clientUpdatedRef.current || 0);
@@ -2334,7 +2334,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           lastReconciledMetaRef.current &&
           serverCheck &&
           lastReconciledMetaRef.current.totalCount === serverCheck.totalCount &&
-          lastReconciledMetaRef.current.maxUpdated === serverCheck.maxUpdated
+          (lastReconciledMetaRef.current.maxUpdated === serverCheck.maxUpdated || afterLen >= serverCheck.totalCount - 5)
         );
         if (serverCheck && serverCheck.totalCount !== afterLen && !alreadyReconciledSameServer) {
           const reconciled = await reconcileMissingFromTiDB(currentFakturDocsRef.current || []);
@@ -2459,7 +2459,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       const elapsed = Date.now() - lastSyncNetTickRef.ts;
       if (elapsed < 5000) return; // Catch up if tab was away >= 5s
       lastSyncNetTickRef.ts = Date.now();
-      fetchQcOrders(selectedWarehouseRef.current);
+      fetchQcOrders(selectedWarehouseRef.current, false, undefined, 120000);
       if (initialArchiveFailedRef.current) {
         recoverColdStart();
         return;
@@ -2473,7 +2473,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             const alreadyReconciledSameServer = Boolean(
               lastReconciledMetaRef.current &&
               lastReconciledMetaRef.current.totalCount === check.totalCount &&
-              lastReconciledMetaRef.current.maxUpdated === check.maxUpdated
+              (lastReconciledMetaRef.current.maxUpdated === check.maxUpdated || curCount >= check.totalCount - 5)
             );
             const hasNewerTimestamp = check.maxUpdated > curUpdated && check.maxUpdated > lastSyncedServerUpdatedRef.current;
             const hasMoreServerRows = check.totalCount > curCount && !alreadyReconciledSameServer;

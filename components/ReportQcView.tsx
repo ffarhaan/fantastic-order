@@ -534,7 +534,7 @@ export default function ReportQcView({
   const [localDoneMap, setLocalDoneMap] = useState<Record<string, { doneBy: string; doneAt: string }>>({});
   const [qcNotedMap, setQcNotedMap] = useState<Record<string, QcCatatanBarangEntry[]>>({});
   const [cancelledOrders, setCancelledOrders] = useState<any[]>([]);
-  const lastNotedFetchRef = useRef<Record<string, number>>({});
+  const qcNotedCacheRef = useRef<Record<string, { sig: string; ts: number; map: Record<string, QcCatatanBarangEntry[]> }>>({});
 
   const fetchCancelledOrders = useCallback(async () => {
     try {
@@ -584,13 +584,35 @@ export default function ReportQcView({
     } catch {}
   }, [warehouse, currentUser, onRefreshQc]);
 
+  const notedVersionTag = useMemo(() => {
+    const whUpper = warehouse.toUpperCase();
+    let count = 0;
+    let qtySum = 0;
+    const top: string[] = [];
+    for (const r of qcOrders) {
+      if ((r?.warehouse || "MBI").toUpperCase() !== whUpper) continue;
+      const c = Number(r?.barang_catatan || 0);
+      if (c > 0) {
+        count++;
+        qtySum += c;
+        if (top.length < 3) top.push(String(r?.so_number || "").trim());
+      }
+    }
+    return `${warehouse}_${count}_${qtySum}_${top.join("-")}`;
+  }, [qcOrders, warehouse]);
+
   const fetchQcNotedItems = useCallback(async (forceFresh = false) => {
     const now = Date.now();
-    if (!forceFresh && now - (lastNotedFetchRef.current[warehouse] || 0) < 60000) return;
-    lastNotedFetchRef.current[warehouse] = now;
+    const cached = qcNotedCacheRef.current[warehouse];
+    if (!forceFresh && cached && cached.sig === notedVersionTag && now - cached.ts < 300000) {
+      setQcNotedMap(cached.map);
+      return;
+    }
+    setQcNotedMap(cached?.map || {});
     try {
+      const vQuery = !forceFresh && notedVersionTag ? `&_v=${encodeURIComponent(notedVersionTag)}` : "";
       const res = await fetch(
-        `/api/tidb?action=qc_noted_items&warehouse=${warehouse}${forceFresh ? "&fresh=true" : ""}`,
+        `/api/tidb?action=qc_noted_items&warehouse=${warehouse}${forceFresh ? "&fresh=true" : ""}${vQuery}`,
         forceFresh ? { cache: "no-store" } : undefined
       );
       const d = await res.json();
@@ -611,12 +633,13 @@ export default function ReportQcView({
             nextMap[so] = parsed;
           }
         }
+        qcNotedCacheRef.current[warehouse] = { sig: notedVersionTag, ts: Date.now(), map: nextMap };
         setQcNotedMap(nextMap);
       }
     } catch (e) {
       console.warn("Failed to fetch qc_noted_items:", e);
     }
-  }, [warehouse]);
+  }, [warehouse, notedVersionTag]);
 
   useEffect(() => {
     if (subTab === "catatan") {
