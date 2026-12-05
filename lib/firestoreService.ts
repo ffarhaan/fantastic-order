@@ -991,31 +991,37 @@ export async function saveFaktursBatch(
 
   let livePrintedKeys: string[] = [];
   let livePrintedAtMap: Record<string, string> = {};
+  let livePrintedByMap: Record<string, string> = {};
   let previousChunkIds: string[] = [];
 
   try {
     const gatheredKeys = new Set<string>();
     const gatheredMap: Record<string, string> = {};
+    const gatheredByMap: Record<string, string> = {};
 
     // Check memory caches first (0ms latency instead of slow network roundtrips)
     if (globalPartitionMap.size > 0) {
       globalPartitionMap.forEach((p) => {
         (p.printedKeys || []).forEach((k) => gatheredKeys.add(k));
         Object.assign(gatheredMap, p.printedAtMap || {});
+        Object.assign(gatheredByMap, p.printedByMap || {});
       });
     }
     if (globalLegacyPrintState) {
       (globalLegacyPrintState.printedKeys || []).forEach((k) => gatheredKeys.add(k));
       Object.assign(gatheredMap, globalLegacyPrintState.printedAtMap || {});
+      Object.assign(gatheredByMap, globalLegacyPrintState.printedByMap || {});
     }
 
     // Authoritatively fetch all server partitions to guarantee 100% complete coverage
     const serverPrintState = await fetchAllLivePrintKeys();
     serverPrintState.printedKeys.forEach((k) => gatheredKeys.add(k));
     Object.assign(gatheredMap, serverPrintState.printedAtMap);
+    Object.assign(gatheredByMap, serverPrintState.printedByMap);
 
     livePrintedKeys = Array.from(gatheredKeys);
     livePrintedAtMap = gatheredMap;
+    livePrintedByMap = gatheredByMap;
 
     if (globalMetadata?.chunkIds && globalMetadata.chunkIds.length > 0) {
       previousChunkIds = globalMetadata.chunkIds;
@@ -1037,6 +1043,10 @@ export async function saveFaktursBatch(
     ...livePrintedAtMap,
     ...(existingPrintState?.printedAtMap || {}),
   };
+  const unifiedPrintedByMap: Record<string, string> = {
+    ...livePrintedByMap,
+    ...(existingPrintState?.printedByMap || {}),
+  };
 
   livePrintedKeys.forEach((k) => registerPrintKeyVariants(k, livePrintedAtMap[k], unifiedPrintedSet, unifiedPrintedAtMap));
   localPrintedKeys.forEach((k) => registerPrintKeyVariants(k, existingPrintState?.printedAtMap?.[k], unifiedPrintedSet, unifiedPrintedAtMap));
@@ -1047,7 +1057,7 @@ export async function saveFaktursBatch(
     const key = isMai && !rawK?.startsWith("MAI-") ? `MAI-${rawK}` : rawK;
     if (key) {
       const candidatePAt = unifiedPrintedAtMap[key] || item.printed_at;
-      const candidatePBy = (existingPrintState?.printedByMap && existingPrintState.printedByMap[key]) || item.printed_by || null;
+      const candidatePBy = unifiedPrintedByMap[key] || item.printed_by || null;
       const isExplicitlyPrinted = Boolean(item.status_cetak || unifiedPrintedSet.has(key));
       const isStale = isStalePrintTimestamp(candidatePAt, item.order_date || (item.extra && (item.extra.order_date as string)));
       const hasValidUser = Boolean(candidatePBy && String(candidatePBy).trim() !== "" && String(candidatePBy).trim() !== "-");
@@ -1059,6 +1069,7 @@ export async function saveFaktursBatch(
         item.status_cetak = true;
         item.printed_at = candidatePAt || new Date().toISOString();
         item.printed_by = candidatePBy || null;
+        if (item.printed_by) unifiedPrintedByMap[key] = item.printed_by;
         registerPrintKeyVariants(key, item.printed_at, unifiedPrintedSet, unifiedPrintedAtMap);
       } else {
         item.status_cetak = false;
@@ -1066,6 +1077,7 @@ export async function saveFaktursBatch(
         if (isStale) {
           unifiedPrintedSet.delete(key);
           delete unifiedPrintedAtMap[key];
+          delete unifiedPrintedByMap[key];
         }
       }
     }
@@ -1096,7 +1108,7 @@ export async function saveFaktursBatch(
   // Only rewrite partitions if new printed keys were actually discovered and added
   const hasNewPrintedKeys = unifiedPrintedSet.size > livePrintedKeys.length;
   const printStatePromise = hasNewPrintedKeys
-    ? updatePrintState(Array.from(unifiedPrintedSet), unifiedPrintedAtMap)
+    ? updatePrintState(Array.from(unifiedPrintedSet), unifiedPrintedAtMap, undefined, unifiedPrintedByMap)
     : Promise.resolve();
 
   // Execute writes in parallel for atomic, instantaneous sync across devices (< 50ms total)
@@ -1113,20 +1125,24 @@ export async function saveFaktursBatch(
 export async function updatePrintState(
   printedKeys: string[],
   printedAtMap: Record<string, string>,
-  unprintedKeys?: string[]
+  unprintedKeys?: string[],
+  printedByMap?: Record<string, string>
 ): Promise<void> {
   const nowIso = new Date().toISOString();
 
   // 1. Group keys by partition bucket
-  const partitionBuckets: Record<string, { keys: string[]; map: Record<string, string> }> = {};
+  const partitionBuckets: Record<string, { keys: string[]; map: Record<string, string>; byMap: Record<string, string> }> = {};
   for (const k of printedKeys) {
     const partId = getPrintPartitionId(k);
     if (!partitionBuckets[partId]) {
-      partitionBuckets[partId] = { keys: [], map: {} };
+      partitionBuckets[partId] = { keys: [], map: {}, byMap: {} };
     }
     partitionBuckets[partId].keys.push(k);
     if (printedAtMap[k]) {
       partitionBuckets[partId].map[k] = printedAtMap[k];
+    }
+    if (printedByMap && printedByMap[k]) {
+      partitionBuckets[partId].byMap[k] = printedByMap[k];
     }
   }
 
@@ -1135,7 +1151,7 @@ export async function updatePrintState(
     for (const k of unprintedKeys) {
       const partId = getPrintPartitionId(k);
       if (!partitionBuckets[partId]) {
-        partitionBuckets[partId] = { keys: [], map: {} };
+        partitionBuckets[partId] = { keys: [], map: {}, byMap: {} };
       }
     }
   }
@@ -1146,12 +1162,14 @@ export async function updatePrintState(
     const existingKeys = existing ? existing.printedKeys : [];
     const mergedKeysSet = new Set<string>([...existingKeys, ...data.keys]);
     const mergedMap = { ...(existing ? existing.printedAtMap : {}), ...data.map };
+    const mergedByMap = { ...(existing?.printedByMap || {}), ...data.byMap };
 
     // Explicitly unprint keys if specified (Strict DOO vs ORA Key Isolation - LOCKED)
     if (unprintedKeys && unprintedKeys.length > 0) {
       unprintedKeys.forEach((k) => {
         mergedKeysSet.delete(k);
         delete mergedMap[k];
+        delete mergedByMap[k];
       });
     }
 
@@ -1161,6 +1179,7 @@ export async function updatePrintState(
         if (mergedMap[k] === "2026-10-01T15:42:48.544Z") {
           mergedKeysSet.delete(k);
           delete mergedMap[k];
+          delete mergedByMap[k];
         }
       });
     }
@@ -1169,7 +1188,8 @@ export async function updatePrintState(
 
     if (existing && existing.printedKeys.length === mergedKeys.length) {
       const allPresent = existing.printedKeys.every((k) => mergedKeysSet.has(k));
-      if (allPresent) return;
+      const allBySame = Object.entries(data.byMap).every(([k, v]) => existing.printedByMap?.[k] === v);
+      if (allPresent && allBySame) return;
     }
 
     const partRef = doc(db, PRINT_PARTITIONS_COLLECTION, partId);
@@ -1177,11 +1197,12 @@ export async function updatePrintState(
       partitionId: partId,
       printedKeysJson: JSON.stringify(mergedKeys),
       printedAtJson: JSON.stringify(mergedMap),
+      printedByJson: JSON.stringify(mergedByMap),
       count: mergedKeys.length,
       updatedAt: nowIso,
     });
     // Immediately update memory cache
-    globalPartitionMap.set(partId, { printedKeys: mergedKeys, printedAtMap: mergedMap });
+    globalPartitionMap.set(partId, { printedKeys: mergedKeys, printedAtMap: mergedMap, printedByMap: mergedByMap });
   });
 
   await Promise.all(partitionWrites);

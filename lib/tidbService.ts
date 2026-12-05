@@ -14,7 +14,8 @@ import { calculateDominantCategory } from "./parser";
 
 export async function syncFaktursToTiDB(
   fakturs: FirestoreFakturDoc[],
-  onProgress?: (processed: number, total: number) => void
+  onProgress?: (processed: number, total: number) => void,
+  skipBroadcastSignal: boolean = false
 ): Promise<void> {
   if (!fakturs || fakturs.length === 0) return;
   try {
@@ -101,8 +102,11 @@ export async function syncFaktursToTiDB(
     for (let i = 0; i < slices.length; i += 4) {
       await Promise.all(slices.slice(i, i + 4).map(upsertSliceWithRetry));
     }
-    // Notify all connected browsers/devices that TiDB has finished writing all chunks!
-    await broadcastRealtimeSignal("fakturs");
+    // Notify all connected browsers/devices that TiDB has finished writing all chunks
+    // (Skipped when caller broadcasts with explicit senderId to prevent redundant self-sync!)
+    if (!skipBroadcastSignal) {
+      await broadcastRealtimeSignal("fakturs");
+    }
 
     // NEVER fail silently: if any slice was rejected, peers cannot see those invoices.
     const failedCount = payload.length - processedCount;
@@ -626,6 +630,57 @@ export async function fetchSingleFakturByKey(invoiceKey: string): Promise<Firest
     return null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Fetch authoritative TiDB documents for a targeted list of invoice keys in parallel slices
+ * with a bounded timeout so upload validation never stalls on slow connections.
+ */
+export async function fetchFaktursByKeysFromTiDB(
+  keys: string[],
+  timeoutMs: number = 2000
+): Promise<FirestoreFakturDoc[]> {
+  const cleanKeys = Array.from(new Set(keys.map((k) => String(k || "").trim()).filter(Boolean)));
+  if (cleanKeys.length === 0) return [];
+
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    const batches: string[][] = [];
+    for (let i = 0; i < cleanKeys.length; i += 500) {
+      batches.push(cleanKeys.slice(i, i + 500));
+    }
+    const results: FirestoreFakturDoc[] = [];
+    for (let i = 0; i < batches.length; i += 4) {
+      const slice = batches.slice(i, i + 4);
+      const responses = await Promise.all(
+        slice.map(async (batch) => {
+          try {
+            const res = await fetch("/api/tidb", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "fetch_by_keys", keys: batch }),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (!res.ok) return [];
+            const data = await res.json();
+            return data.success && Array.isArray(data.fakturs) ? (data.fakturs as FirestoreFakturDoc[]) : [];
+          } catch {
+            return [];
+          }
+        })
+      );
+      for (const r of responses) {
+        if (r.length > 0) results.push(...r);
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

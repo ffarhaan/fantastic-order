@@ -50,7 +50,7 @@ import {
 import { playShipmentChime, isShipmentSoundEnabled, setShipmentSoundEnabled } from "@/lib/soundEffects";
 import { subscribeToDoCheckerLive } from "@/lib/doCheckerService";
 import { extractNotedItems } from "@/lib/qcParser";
-import { syncFaktursToTiDB, syncFaktursToTiDBBackground, syncMissingFaktursToTiDB, reconcileMissingFromTiDB, syncPrintStatusToTiDBBackground, fetchFaktursFromTiDB, fetchFaktursLiteFromTiDB, fetchSingleFakturByKey, getLocalCachedFakturs, getLocalCachedItemsMap, setLocalCachedFakturs, setLocalCachedPrintState, setLocalCachedParetoEntry, clearLocalCachedFakturs, clearAllFaktursInTiDB, checkTiDBUpdates, fetchTiDBDelta } from "@/lib/tidbService";
+import { syncFaktursToTiDB, syncFaktursToTiDBBackground, syncMissingFaktursToTiDB, reconcileMissingFromTiDB, syncPrintStatusToTiDBBackground, fetchFaktursFromTiDB, fetchFaktursLiteFromTiDB, fetchSingleFakturByKey, fetchFaktursByKeysFromTiDB, getLocalCachedFakturs, getLocalCachedItemsMap, setLocalCachedFakturs, setLocalCachedPrintState, setLocalCachedParetoEntry, clearLocalCachedFakturs, clearAllFaktursInTiDB, checkTiDBUpdates, fetchTiDBDelta } from "@/lib/tidbService";
 import LoginModal, { AppUser } from "@/components/LoginModal";
 import UserProfileModal from "@/components/UserProfileModal";
 import ChangePasswordModal from "@/components/ChangePasswordModal";
@@ -3067,10 +3067,27 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         // Anti-Flapping Echo Guard:
         // Individual print toggles are ALREADY synchronously handled by togglePrint (locally in 0ms)
         // and broadcasted via subscribeToPrintSignal (<20ms).
-        // Background partition echo snapshots MUST NOT loop over all documents or mutate printedInvoices!
+        // For `reason === "print"`, fast-skip echoes that introduce no new keys or missing printed_by/printed_at metadata;
+        // otherwise merge cumulatively without triggering heavy full-table re-reads.
         if (reason === "print") {
-          setLoading(false);
-          return;
+          const psKeys = printState?.printedKeys || [];
+          const psByMap = printState?.printedByMap || {};
+          const psAtMap = printState?.printedAtMap || {};
+          const curKeys = printedInvoicesRef.current;
+          const curByMap = printedByMapRef.current;
+          const curAtMap = printedAtMapRef.current;
+          let hasNewPartitionDelta = false;
+          for (let i = 0; i < psKeys.length; i++) {
+            const k = psKeys[i];
+            if (!curKeys.has(k) || (psByMap[k] && !curByMap[k]) || (psAtMap[k] && !curAtMap[k])) {
+              hasNewPartitionDelta = true;
+              break;
+            }
+          }
+          if (!hasNewPartitionDelta) {
+            setLoading(false);
+            return;
+          }
         }
 
         if (printState) {
@@ -3085,7 +3102,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             ...newKeys,
           ]);
 
-          if (currentFakturDocsRef.current) {
+          if (reason !== "print" && currentFakturDocsRef.current) {
             for (let i = 0; i < currentFakturDocsRef.current.length; i++) {
               const d = currentFakturDocsRef.current[i];
               const k = getAuthoritativeDocKey(d);
@@ -3102,6 +3119,16 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           if (!hasPrintChange) {
             for (const k of mergedSet) {
               if (!curSet.has(k)) {
+                hasPrintChange = true;
+                break;
+              }
+            }
+          }
+          if (!hasPrintChange) {
+            const curBy = printedByMapRef.current;
+            const curAt = printedAtMapRef.current;
+            for (const k of mergedSet) {
+              if ((newByMap[k] && !curBy[k]) || (newMap[k] && !curAt[k])) {
                 hasPrintChange = true;
                 break;
               }
@@ -3129,7 +3156,17 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                   const isStale = isStalePrintTimestamp(candidatePAt, d.order_date || d.extra?.order_date);
                   // Zero System-Print Mandate: Faktur HANYA boleh Done jika TIDAK stale DAN ada nama user fisik sah!
                   if (!isStale && hasValidUser) {
-                    if (!d.status_cetak) docRecordsCacheMap.delete(d);
+                    if (!d.status_cetak) {
+                      const cachedEntry = docRecordsCacheMap.get(d);
+                      if (cachedEntry?.recs) {
+                        for (const rec of cachedEntry.recs) {
+                          rec.status_cetak = true;
+                          rec.printed_at = d.printed_at || candidatePAt || null;
+                          rec.printed_by = candidatePBy;
+                        }
+                      }
+                      docRecordsCacheMap.delete(d);
+                    }
                     d.status_cetak = true;
                     d.printed_at = d.printed_at || candidatePAt || null;
                     d.printed_by = candidatePBy;
@@ -5012,13 +5049,40 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
         const importedAt = new Date().toISOString();
 
-        // 1. Authoritative complete live printed keys from remote Firestore partitions, module caches, and refs
-        // Bounded 2.5s timeout so slow Firestore network never stalls upload UI
-        const serverLive = await Promise.race([
-          fetchAllLivePrintKeys().catch(() => ({ printedKeys: [] as string[], printedAtMap: {} as Record<string, string> })),
-          new Promise<{ printedKeys: string[]; printedAtMap: Record<string, string> }>((resolve) =>
-            setTimeout(() => resolve({ printedKeys: [], printedAtMap: {} }), 2500)
-          ),
+        // Precompute possible keys touched by this upload so server fetch & prevDocSnapshotMap ONLY inspect touched docs
+        const touchedKeysPreview = new Set<string>();
+        for (let i = 0; i < parsed.length; i++) {
+          const r = parsed[i];
+          const isOra = r.jenisTransaksi === "ORA" || isOraCustomer(r.customerName);
+          const cleanInv = String(r.invoiceNumber || "").trim().replace(/-1P$/i, "");
+          if (!cleanInv || cleanInv === "-" || cleanInv === "0") continue;
+          const isMai = r.entity === "MAI";
+          const baseKey = r.invoiceKey || (isMai ? `MAI-${isOra ? `${cleanInv}-1P` : cleanInv}` : (isOra ? `${cleanInv}-1P` : cleanInv));
+          touchedKeysPreview.add(baseKey);
+          const fallbackKey = isMai ? `MAI-${cleanInv}` : cleanInv;
+          touchedKeysPreview.add(fallbackKey);
+          const incSO = String(r.orderNumber || "").trim();
+          if (incSO && incSO !== "-") {
+            touchedKeysPreview.add(`${baseKey}__${incSO}`);
+          }
+        }
+
+        // 1. Authoritative complete live printed keys (including printedByMap) from remote Firestore partitions & TiDB touched keys in parallel
+        // Bounded timeouts so slow network never stalls upload UI
+        const [serverLive, serverTouchedDocs] = await Promise.all([
+          Promise.race([
+            fetchAllLivePrintKeys().catch(() => ({
+              printedKeys: new Set<string>(),
+              printedAtMap: {} as Record<string, string>,
+              printedByMap: {} as Record<string, string>,
+            })),
+            new Promise<{ printedKeys: Set<string>; printedAtMap: Record<string, string>; printedByMap: Record<string, string> }>((resolve) =>
+              setTimeout(() => resolve({ printedKeys: new Set<string>(), printedAtMap: {}, printedByMap: {} }), 2500)
+            ),
+          ]),
+          touchedKeysPreview.size > 0
+            ? fetchFaktursByKeysFromTiDB(Array.from(touchedKeysPreview), 2000).catch(() => [] as FirestoreFakturDoc[])
+            : Promise.resolve([] as FirestoreFakturDoc[]),
         ]);
         const livePrint = getLivePrintState();
         const livePrintedKeys = new Set<string>();
@@ -5027,9 +5091,14 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         printedInvoicesRef.current.forEach((k) => livePrintedKeys.add(k));
 
         const livePrintedAtMap: Record<string, string> = {
-          ...serverLive.printedAtMap,
-          ...livePrint.printedAtMap,
-          ...printedAtMapRef.current,
+          ...(serverLive.printedAtMap || {}),
+          ...(livePrint.printedAtMap || {}),
+          ...(printedAtMapRef.current || {}),
+        };
+        const livePrintedByMap: Record<string, string> = {
+          ...(serverLive.printedByMap || {}),
+          ...(livePrint.printedByMap || {}),
+          ...(printedByMapRef.current || {}),
         };
         const loadedProgression: InvoiceProgression | null = invoiceProgressionRef.current;
         let existingDBDocs: FirestoreFakturDoc[] = currentFakturDocsRef.current || [];
@@ -5048,25 +5117,8 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           }
         }
 
-        // Precompute possible keys touched by this upload so prevDocSnapshotMap ONLY hashes touched docs
-        const touchedKeysPreview = new Set<string>();
-        for (let i = 0; i < parsed.length; i++) {
-          const r = parsed[i];
-          const isOra = r.jenisTransaksi === "ORA" || isOraCustomer(r.customerName);
-          const cleanInv = String(r.invoiceNumber || "").trim().replace(/-1P$/i, "");
-          if (!cleanInv || cleanInv === "-" || cleanInv === "0") continue;
-          const isMai = r.entity === "MAI";
-          const baseKey = r.invoiceKey || (isMai ? `MAI-${isOra ? `${cleanInv}-1P` : cleanInv}` : (isOra ? `${cleanInv}-1P` : cleanInv));
-          touchedKeysPreview.add(baseKey);
-          const fallbackKey = isMai ? `MAI-${cleanInv}` : cleanInv;
-          touchedKeysPreview.add(fallbackKey);
-          const incSO = String(r.orderNumber || "").trim();
-          if (incSO && incSO !== "-") {
-            touchedKeysPreview.add(`${baseKey}__${incSO}`);
-          }
-        }
-
-        // Unify with current in-memory documents to guarantee zero data loss between fast consecutive uploads
+        // Unify with current in-memory documents AND authoritative TiDB touched docs so stale local IndexedDB
+        // never misses another laptop's Done Print (e.g. printed_by) or newer SO metadata!
         const combinedExistingMap = new Map<string, FirestoreFakturDoc>();
         currentFakturDocsRef.current.forEach((d) => {
           const k = getAuthoritativeDocKey(d);
@@ -5076,13 +5128,43 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           const k = getAuthoritativeDocKey(d);
           if (k) combinedExistingMap.set(k, d);
         });
+        serverTouchedDocs.forEach((sd) => {
+          const k = getAuthoritativeDocKey(sd);
+          if (!k) return;
+          const prev = combinedExistingMap.get(k);
+          const prevSO = String(prev?.no_sales_order || "").trim();
+          const srvSO = String(sd.no_sales_order || "").trim();
+          if (!prev || ((!prevSO || prevSO === "-") && srvSO && srvSO !== "-")) {
+            const preserveLocalPrint = Boolean(prev?.status_cetak && !sd.status_cetak);
+            combinedExistingMap.set(k, preserveLocalPrint ? {
+              ...sd,
+              status_cetak: true,
+              printed_at: prev!.printed_at || sd.printed_at || null,
+              printed_by: prev!.printed_by || sd.printed_by || null,
+            } : sd);
+          } else {
+            const mergedArr = mergeKumulatifDocs([prev], [sd]);
+            if (mergedArr.length > 0) {
+              combinedExistingMap.set(k, mergedArr[0]);
+            }
+          }
+          if (sd.status_cetak) {
+            const isStaleServer = isStalePrintTimestamp(sd.printed_at, sd.order_date || (sd.extra?.order_date as string));
+            const hasValidServerUser = Boolean(sd.printed_by && String(sd.printed_by).trim() !== "" && String(sd.printed_by).trim() !== "-");
+            if (!isStaleServer && hasValidServerUser) {
+              livePrintedKeys.add(k);
+              if (sd.printed_at && !livePrintedAtMap[k]) livePrintedAtMap[k] = sd.printed_at;
+              if (sd.printed_by && !livePrintedByMap[k]) livePrintedByMap[k] = sd.printed_by;
+            }
+          }
+        });
         const existingDBDocsUnified = sanitizeDuplicateCompositeDocs(Array.from(combinedExistingMap.values()));
 
         const existingDB = existingDBDocsUnified as unknown as Array<Record<string, unknown>>;
 
         const existingStatusMap = new Map<
           string,
-          { status_cetak: boolean; printed_at: string | null; no_sales_order: string; extra: Record<string, unknown> }
+          { status_cetak: boolean; printed_at: string | null; printed_by: string | null; customer_name: string | null; no_sales_order: string; extra: Record<string, unknown> }
         >();
 
         let prevOraNum = -1;
@@ -5143,6 +5225,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             livePrintedKeys.has(targetKey)
           );
           const pCandidate = (row.printed_at as string) || livePrintedAtMap[targetKey];
+          const pByCandidate = (row.printed_by as string) || (extra.printed_by as string) || livePrintedByMap[targetKey] || null;
           const isExplicitlyPrinted = Boolean(row.status_cetak) || isLocallyMarked;
           const isStale = isStalePrintTimestamp(pCandidate, (row.order_date as string) || (extra.order_date as string));
           // Mandat Mutlak User (LOCKED_RULES.md Sec 1.D & Aturan 7): Stempel stale (>24 jam sebelum order_date) WAJIB diabaikan!
@@ -5152,17 +5235,26 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             if (!livePrintedAtMap[targetKey]) {
               livePrintedAtMap[targetKey] = pCandidate || new Date().toISOString();
             }
+            if (pByCandidate && !livePrintedByMap[targetKey]) {
+              livePrintedByMap[targetKey] = pByCandidate;
+            }
           } else {
             livePrintedKeys.delete(targetKey);
             delete livePrintedAtMap[targetKey];
+            delete livePrintedByMap[targetKey];
           }
           const docPrintedAt = isDocPrinted
             ? (livePrintedAtMap[targetKey] || (row.printed_at as string) || null)
+            : null;
+          const docPrintedBy = isDocPrinted
+            ? (livePrintedByMap[targetKey] || pByCandidate || null)
             : null;
 
           const statusInfo = {
             status_cetak: isDocPrinted,
             printed_at: docPrintedAt,
+            printed_by: docPrintedBy,
+            customer_name: cust || null,
             no_sales_order: String(row.no_sales_order || "-"),
             extra,
           };
@@ -5184,6 +5276,8 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                     existingStatusMap.set(k, {
                       status_cetak: isDocPrinted,
                       printed_at: isDocPrinted ? (livePrintedAtMap[k] || null) : null,
+                      printed_by: isDocPrinted ? (livePrintedByMap[k] || null) : null,
+                      customer_name: null,
                       no_sales_order: "-",
                       extra: {},
                     });
@@ -5240,6 +5334,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             livePrintedKeys.has(k)
           );
           const pCandidate = doc.printed_at || livePrintedAtMap[k];
+          const pByCandidate = doc.printed_by || (doc.extra as any)?.printed_by || livePrintedByMap[k] || null;
           const isExplicitlyPrinted = Boolean(doc.status_cetak) || isLocallyMarked;
           const isStale = isStalePrintTimestamp(pCandidate, doc.order_date || (doc.extra && (doc.extra.order_date as string)));
           // Mandat Mutlak User (LOCKED_RULES.md Sec 1.D & Aturan 7): Stempel stale (>24 jam sebelum order_date) WAJIB diabaikan!
@@ -5249,21 +5344,29 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             if (!livePrintedAtMap[k]) {
               livePrintedAtMap[k] = pCandidate || new Date().toISOString();
             }
+            if (pByCandidate && !livePrintedByMap[k]) {
+              livePrintedByMap[k] = pByCandidate;
+            }
           } else {
             livePrintedKeys.delete(k);
             delete livePrintedAtMap[k];
+            delete livePrintedByMap[k];
           }
           const docPAt = isDocPrinted
             ? (livePrintedAtMap[k] || doc.printed_at || null)
             : null;
+          const docPBy = isDocPrinted
+            ? (livePrintedByMap[k] || pByCandidate || null)
+            : null;
 
-          if (Boolean(doc.status_cetak) === isDocPrinted && (doc.printed_at || null) === docPAt) {
+          if (Boolean(doc.status_cetak) === isDocPrinted && (doc.printed_at || null) === docPAt && (doc.printed_by || null) === docPBy) {
             invMap.set(k, doc);
           } else {
             invMap.set(k, {
               ...doc,
               status_cetak: isDocPrinted,
               printed_at: docPAt,
+              printed_by: docPBy,
             });
           }
           if (existingDBDocsUnified.length >= 500 && touchedKeysPreview.has(k)) {
@@ -5273,6 +5376,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
         const mergedPrintedSet = livePrintedKeys;
         const mergedPrintedAtMap = livePrintedAtMap;
+        const mergedPrintedByMap = livePrintedByMap;
 
         const newUnprintedKeysSet = new Set<string>();
         const brandNewUnprintedKeysSet = new Set<string>();
@@ -5383,10 +5487,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             ) : null);
 
           const candidatePBy = (existingEntry && (existingEntry.printed_by || (existingEntry.extra as any)?.printed_by)) ||
+            mergedPrintedByMap[targetKey] ||
             (printedByMapRef.current && printedByMapRef.current[targetKey]) ||
             (prevInfo && (prevInfo as any).printed_by) ||
             (isSameSO ? (
               (existingEntryCandidate && (existingEntryCandidate.printed_by || (existingEntryCandidate.extra as any)?.printed_by)) ||
+              mergedPrintedByMap[baseTargetKey] ||
               (prevInfoCandidate && (prevInfoCandidate as any).printed_by)
             ) : null);
 
@@ -5431,6 +5537,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             printedBy = candidatePBy || currentUserRef.current?.name || "Admin";
             mergedPrintedSet.add(targetKey);
             mergedPrintedAtMap[targetKey] = printedAt;
+            if (printedBy) mergedPrintedByMap[targetKey] = printedBy;
             newUnprintedKeysSet.delete(targetKey);
             brandNewUnprintedKeysSet.delete(targetKey);
             if (isSameSO && fallbackCleanKey !== targetKey && invMap.has(fallbackCleanKey)) {
@@ -5447,6 +5554,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             brandNewUnprintedKeysSet.add(targetKey);
             mergedPrintedSet.delete(targetKey);
             delete mergedPrintedAtMap[targetKey];
+            delete mergedPrintedByMap[targetKey];
             printedInvoicesRef.current.delete(targetKey);
             if (printedAtMapRef.current) delete printedAtMapRef.current[targetKey];
             if (printedByMapRef.current) delete printedByMapRef.current[targetKey];
@@ -5896,6 +6004,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           {
             printedKeys: Array.from(finalPrintedSet),
             printedAtMap: finalPrintedAtMap,
+            printedByMap: finalPrintedByMap,
             updatedAt: new Date().toISOString(),
           },
           Array.from(brandNewUnprintedKeysSet),
@@ -5918,11 +6027,15 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             }
           };
 
-          syncFaktursToTiDB(dirtyUploadedDocs, (done, total) => {
-            if (total > 500) {
-              showToast(`💾 Menyimpan ke database: ${done} / ${total} faktur (${Math.round((done / total) * 100)}%)...`);
-            }
-          })
+          syncFaktursToTiDB(
+            dirtyUploadedDocs,
+            (done, total) => {
+              if (total > 500) {
+                showToast(`💾 Menyimpan ke database: ${done} / ${total} faktur (${Math.round((done / total) * 100)}%)...`);
+              }
+            },
+            true
+          )
             .then(() => {
               releaseBeforeUnload();
               for (const d of dirtyUploadedDocs) {
@@ -5942,7 +6055,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
               }
               console.warn("[Upload] TiDB initial save attempt failed, retrying in background:", dbErr);
               setTimeout(() => {
-                syncFaktursToTiDB(dirtyUploadedDocs)
+                syncFaktursToTiDB(dirtyUploadedDocs, undefined, true)
                   .then(() => {
                     for (const d of dirtyUploadedDocs) {
                       const k = getAuthoritativeDocKey(d);
