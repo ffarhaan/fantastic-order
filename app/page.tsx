@@ -282,6 +282,59 @@ function buildItemsFromRaw(
   });
 }
 
+function isValidPrintUserStr(by: string | null | undefined): boolean {
+  return Boolean(by && String(by).trim() !== "" && String(by).trim() !== "-");
+}
+
+function resolveBestPrintProof(
+  orderDate: string | null | undefined,
+  primaryAt: string | null | undefined,
+  primaryBy: string | null | undefined,
+  secondaryAt: string | null | undefined,
+  secondaryBy: string | null | undefined,
+  allowLegacyFallback: boolean = false
+): { printedAt: string | null; printedBy: string | null; isStale: boolean; hasValidUser: boolean } {
+  const pAt = primaryAt || null;
+  const sAt = secondaryAt || null;
+  const pByRaw = primaryBy ? String(primaryBy).trim() : "";
+  const sByRaw = secondaryBy ? String(secondaryBy).trim() : "";
+  const pStale = isStalePrintTimestamp(pAt, orderDate);
+  const sStale = isStalePrintTimestamp(sAt, orderDate);
+  const pHasUser = isValidPrintUserStr(pByRaw);
+  const sHasUser = isValidPrintUserStr(sByRaw);
+
+  const pValid = !pStale && pHasUser;
+  const sValid = !sStale && sHasUser;
+
+  if (pValid && sValid) {
+    const pMs = pAt ? getCachedDateMs(pAt) : 0;
+    const sMs = sAt ? getCachedDateMs(sAt) : 0;
+    if (sMs > pMs) {
+      return { printedAt: sAt, printedBy: sByRaw, isStale: false, hasValidUser: true };
+    }
+    return { printedAt: pAt || sAt, printedBy: pByRaw, isStale: false, hasValidUser: true };
+  }
+  if (pValid) {
+    return { printedAt: pAt || (!sStale ? sAt : null), printedBy: pByRaw, isStale: false, hasValidUser: true };
+  }
+  if (sValid) {
+    return { printedAt: sAt || (!pStale ? pAt : null), printedBy: sByRaw, isStale: false, hasValidUser: true };
+  }
+
+  const bestAt = !pStale && pAt ? pAt : (!sStale && sAt ? sAt : (pAt || sAt));
+  const bestIsStale = isStalePrintTimestamp(bestAt, orderDate);
+  const hasExplicitInvalidDash = pByRaw === "-" || sByRaw === "-";
+  if (allowLegacyFallback && !bestIsStale && !hasExplicitInvalidDash) {
+    return { printedAt: bestAt, printedBy: "Admin (Legacy)", isStale: false, hasValidUser: true };
+  }
+  return {
+    printedAt: bestAt,
+    printedBy: pByRaw || sByRaw || null,
+    isStale: bestIsStale,
+    hasValidUser: false,
+  };
+}
+
 function dbRowsToFakturRecords(
   rows: Array<Record<string, unknown>>,
   productOverrides?: Record<string, string>,
@@ -3136,8 +3189,37 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           }
 
           if (hasPrintChange) {
-            const combinedAt = { ...printedAtMapRef.current, ...newMap };
-            const combinedBy = { ...printedByMapRef.current, ...newByMap };
+            const docByKey = new Map<string, FirestoreFakturDoc>();
+            if (currentFakturDocsRef.current) {
+              for (let i = 0; i < currentFakturDocsRef.current.length; i++) {
+                const d = currentFakturDocsRef.current[i];
+                const k = getAuthoritativeDocKey(d);
+                if (k) docByKey.set(k, d);
+              }
+            }
+            const combinedAt: Record<string, string> = { ...(printedAtMapRef.current || {}) };
+            const combinedBy: Record<string, string> = { ...(printedByMapRef.current || {}) };
+            for (const k of mergedSet) {
+              const curDoc = docByKey.get(k);
+              const ord = curDoc?.order_date || (curDoc?.extra?.order_date as string) || curDoc?.transaction_date;
+              const best = resolveBestPrintProof(
+                ord,
+                combinedAt[k] || curDoc?.printed_at,
+                combinedBy[k] || curDoc?.printed_by,
+                newMap[k],
+                newByMap[k],
+                false
+              );
+              if (best.hasValidUser && !best.isStale) {
+                if (best.printedAt) combinedAt[k] = best.printedAt;
+                if (best.printedBy) combinedBy[k] = best.printedBy;
+              } else {
+                if (newMap[k] && !combinedAt[k]) combinedAt[k] = newMap[k];
+                if (isValidPrintUserStr(newByMap[k]) && !isValidPrintUserStr(combinedBy[k])) {
+                  combinedBy[k] = newByMap[k];
+                }
+              }
+            }
             setPrintedInvoices(mergedSet);
             printedInvoicesRef.current = mergedSet;
             setPrintedAtMap(combinedAt);
@@ -3150,27 +3232,33 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
                 const d = currentFakturDocsRef.current[i];
                 const k = getAuthoritativeDocKey(d);
                 if (k && mergedSet.has(k)) {
-                  const candidatePAt = combinedAt[k] || d.printed_at;
-                  const candidatePBy = combinedBy[k] || d.printed_by || (d.status_cetak ? "Admin (Legacy)" : null);
-                  const hasValidUser = Boolean(candidatePBy && String(candidatePBy).trim() !== "" && String(candidatePBy).trim() !== "-");
-                  const isStale = isStalePrintTimestamp(candidatePAt, d.order_date || d.extra?.order_date);
+                  const ord = d.order_date || (d.extra?.order_date as string) || d.transaction_date;
+                  const best = resolveBestPrintProof(
+                    ord,
+                    combinedAt[k],
+                    combinedBy[k],
+                    d.printed_at,
+                    d.printed_by,
+                    Boolean(d.status_cetak || mergedSet.has(k))
+                  );
                   // Zero System-Print Mandate: Faktur HANYA boleh Done jika TIDAK stale DAN ada nama user fisik sah!
-                  if (!isStale && hasValidUser) {
+                  if (!best.isStale && best.hasValidUser) {
                     if (!d.status_cetak) {
                       const cachedEntry = docRecordsCacheMap.get(d);
                       if (cachedEntry?.recs) {
                         for (const rec of cachedEntry.recs) {
                           rec.status_cetak = true;
-                          rec.printed_at = d.printed_at || candidatePAt || null;
-                          rec.printed_by = candidatePBy;
+                          rec.printed_at = best.printedAt || d.printed_at || null;
+                          rec.printed_by = best.printedBy;
                         }
                       }
                       docRecordsCacheMap.delete(d);
                     }
                     d.status_cetak = true;
-                    d.printed_at = d.printed_at || candidatePAt || null;
-                    d.printed_by = candidatePBy;
-                    combinedBy[k] = candidatePBy || "";
+                    d.printed_at = best.printedAt || d.printed_at || null;
+                    d.printed_by = best.printedBy;
+                    if (best.printedAt) combinedAt[k] = best.printedAt;
+                    if (best.printedBy) combinedBy[k] = best.printedBy;
                   } else if (!d.status_cetak) {
                     d.status_cetak = false;
                     d.printed_at = null;
@@ -3929,18 +4017,27 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       const docStatus = Boolean((g as any)._docStatusCetak);
       const docPAt = (g as any)._docPrintedAt || null;
       const docPBy = (g as any)._docPrintedBy || null;
-      const candidatePAt = printedAtMap[g.key] || g.printedAt || docPAt || null;
-      const candidatePBy = printedByMap[g.key] || g.printedBy || docPBy || ((printedInvoices.has(g.key) || docStatus) ? "Admin (Legacy)" : null);
+      const hasAnyPrintMark = printedInvoices.has(g.key) || docStatus;
+      const proof = resolveBestPrintProof(
+        g.orderDate || g.transactionDate,
+        printedAtMap[g.key] || g.printedAt,
+        printedByMap[g.key] || g.printedBy,
+        docPAt,
+        docPBy,
+        hasAnyPrintMark
+      );
+      const candidatePAt = proof.printedAt;
+      const candidatePBy = proof.printedBy;
 
       // STRICT MANDAT USER & VALIDASI 3 DIMENSI (LOCKED_RULES.md Butir 8):
       // Status cetak HANYA sah jika:
       // 1. Terdaftar di printedInvoices ATAU _docStatusCetak
       // 2. Bukan stempel cetak lampau (!isStale) berdasarkan orderDate / transactionDate
       // 3. Memiliki tanda tangan user fisik sah (hasValidUser: bukan null / '-' / kosong)
-      const isStale = isStalePrintTimestamp(candidatePAt, g.orderDate || g.transactionDate);
-      const hasValidUser = Boolean(candidatePBy && String(candidatePBy).trim() !== "" && String(candidatePBy).trim() !== "-");
+      const isStale = proof.isStale;
+      const hasValidUser = proof.hasValidUser;
 
-      const isPrinted = !isStale && hasValidUser && (printedInvoices.has(g.key) || docStatus);
+      const isPrinted = !isStale && hasValidUser && hasAnyPrintMark;
       const pAt = isPrinted ? candidatePAt : null;
       let kat = g.kategori;
       let dklk = g.dklk;
@@ -5149,12 +5246,19 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             }
           }
           if (sd.status_cetak) {
-            const isStaleServer = isStalePrintTimestamp(sd.printed_at, sd.order_date || (sd.extra?.order_date as string));
-            const hasValidServerUser = Boolean(sd.printed_by && String(sd.printed_by).trim() !== "" && String(sd.printed_by).trim() !== "-");
-            if (!isStaleServer && hasValidServerUser) {
+            const ordServer = sd.order_date || (sd.extra?.order_date as string) || sd.transaction_date;
+            const bestServer = resolveBestPrintProof(
+              ordServer,
+              sd.printed_at,
+              sd.printed_by,
+              livePrintedAtMap[k],
+              livePrintedByMap[k],
+              false
+            );
+            if (!bestServer.isStale && bestServer.hasValidUser) {
               livePrintedKeys.add(k);
-              if (sd.printed_at && !livePrintedAtMap[k]) livePrintedAtMap[k] = sd.printed_at;
-              if (sd.printed_by && !livePrintedByMap[k]) livePrintedByMap[k] = sd.printed_by;
+              if (bestServer.printedAt) livePrintedAtMap[k] = bestServer.printedAt;
+              if (bestServer.printedBy) livePrintedByMap[k] = bestServer.printedBy;
             }
           }
         });
@@ -5224,19 +5328,28 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             (printedInvoicesRef.current && printedInvoicesRef.current.has(targetKey)) ||
             livePrintedKeys.has(targetKey)
           );
-          const pCandidate = (row.printed_at as string) || livePrintedAtMap[targetKey];
-          const pByCandidate = (row.printed_by as string) || (extra.printed_by as string) || livePrintedByMap[targetKey] || null;
+          const rowOrdDate = (row.order_date as string) || (extra.order_date as string) || (row.transaction_date as string);
           const isExplicitlyPrinted = Boolean(row.status_cetak) || isLocallyMarked;
-          const isStale = isStalePrintTimestamp(pCandidate, (row.order_date as string) || (extra.order_date as string));
+          const rowProof = resolveBestPrintProof(
+            rowOrdDate,
+            row.printed_at as string,
+            (row.printed_by as string) || (extra.printed_by as string),
+            livePrintedAtMap[targetKey],
+            livePrintedByMap[targetKey],
+            isExplicitlyPrinted
+          );
+          const isStale = rowProof.isStale;
           // Mandat Mutlak User (LOCKED_RULES.md Sec 1.D & Aturan 7): Stempel stale (>24 jam sebelum order_date) WAJIB diabaikan!
           const isDocPrinted = !isStale && (isLocallyMarked || isExplicitlyPrinted);
           if (isDocPrinted) {
             livePrintedKeys.add(targetKey);
-            if (!livePrintedAtMap[targetKey]) {
-              livePrintedAtMap[targetKey] = pCandidate || new Date().toISOString();
+            if (rowProof.printedAt) {
+              livePrintedAtMap[targetKey] = rowProof.printedAt;
+            } else if (!livePrintedAtMap[targetKey]) {
+              livePrintedAtMap[targetKey] = new Date().toISOString();
             }
-            if (pByCandidate && !livePrintedByMap[targetKey]) {
-              livePrintedByMap[targetKey] = pByCandidate;
+            if (rowProof.hasValidUser && rowProof.printedBy) {
+              livePrintedByMap[targetKey] = rowProof.printedBy;
             }
           } else {
             livePrintedKeys.delete(targetKey);
@@ -5244,10 +5357,10 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             delete livePrintedByMap[targetKey];
           }
           const docPrintedAt = isDocPrinted
-            ? (livePrintedAtMap[targetKey] || (row.printed_at as string) || null)
+            ? (rowProof.printedAt || livePrintedAtMap[targetKey] || (row.printed_at as string) || null)
             : null;
           const docPrintedBy = isDocPrinted
-            ? (livePrintedByMap[targetKey] || pByCandidate || null)
+            ? (rowProof.printedBy || livePrintedByMap[targetKey] || null)
             : null;
 
           const statusInfo = {

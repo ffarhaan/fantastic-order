@@ -9,6 +9,7 @@ import {
   onSnapshot,
   deleteDoc,
   updateDoc,
+  runTransaction,
   Unsubscribe,
 } from "firebase/firestore";
 import { db } from "./firebase";
@@ -1051,6 +1052,9 @@ export async function saveFaktursBatch(
   livePrintedKeys.forEach((k) => registerPrintKeyVariants(k, livePrintedAtMap[k], unifiedPrintedSet, unifiedPrintedAtMap));
   localPrintedKeys.forEach((k) => registerPrintKeyVariants(k, existingPrintState?.printedAtMap?.[k], unifiedPrintedSet, unifiedPrintedAtMap));
 
+  const livePrintedKeysSet = new Set<string>(livePrintedKeys);
+  const staleKeysToPurgeSet = new Set<string>();
+
   for (const item of fakturs) {
     const isMai = Boolean(item.entity === "MAI" || item.id?.startsWith("MAI-") || item.no_faktur?.startsWith("MAI-"));
     const rawK = item.id || item.no_faktur;
@@ -1074,10 +1078,13 @@ export async function saveFaktursBatch(
       } else {
         item.status_cetak = false;
         item.printed_at = null;
-        if (isStale) {
+        if (isStale || newUnprintedSet.has(key)) {
           unifiedPrintedSet.delete(key);
           delete unifiedPrintedAtMap[key];
           delete unifiedPrintedByMap[key];
+          if (livePrintedKeysSet.has(key)) {
+            staleKeysToPurgeSet.add(key);
+          }
         }
       }
     }
@@ -1105,10 +1112,16 @@ export async function saveFaktursBatch(
     };
   });
 
-  // Only rewrite partitions if new printed keys were actually discovered and added
+  // Rewrite partitions when new printed keys were discovered OR stale/colliding keys must be purged
+  const staleKeysToPurge = Array.from(staleKeysToPurgeSet);
   const hasNewPrintedKeys = unifiedPrintedSet.size > livePrintedKeys.length;
-  const printStatePromise = hasNewPrintedKeys
-    ? updatePrintState(Array.from(unifiedPrintedSet), unifiedPrintedAtMap, undefined, unifiedPrintedByMap)
+  const printStatePromise = (hasNewPrintedKeys || staleKeysToPurge.length > 0)
+    ? updatePrintState(
+        Array.from(unifiedPrintedSet),
+        unifiedPrintedAtMap,
+        staleKeysToPurge.length > 0 ? staleKeysToPurge : undefined,
+        unifiedPrintedByMap
+      )
     : Promise.resolve();
 
   // Execute writes in parallel for atomic, instantaneous sync across devices (< 50ms total)
@@ -1118,9 +1131,118 @@ export async function saveFaktursBatch(
   ]);
 }
 
+// Per-partition sequential mutex + Firestore transaction helper so rapid consecutive clicks
+// and multi-laptop Done Print writes NEVER overwrite each other back to stale timestamps.
+const partitionWriteQueue = new Map<string, Promise<void>>();
+
+function toTimeMs(isoOrStr: string | null | undefined): number {
+  if (!isoOrStr) return 0;
+  const s = String(isoOrStr).trim();
+  const mId = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (mId && Number(mId[1]) <= 31 && Number(mId[2]) <= 12) {
+    return new Date(Number(mId[3]), Number(mId[2]) - 1, Number(mId[1]), Number(mId[4] || 0), Number(mId[5] || 0), Number(mId[6] || 0)).getTime();
+  }
+  const t = new Date(s).getTime();
+  return isNaN(t) ? 0 : t;
+}
+
+function isValidPrintUser(by: string | null | undefined): boolean {
+  return Boolean(by && String(by).trim() !== "" && String(by).trim() !== "-");
+}
+
+function mergePrintEntrySafely(
+  k: string,
+  incomingAt: string | null | undefined,
+  incomingBy: string | null | undefined,
+  targetAtMap: Record<string, string>,
+  targetByMap: Record<string, string>
+) {
+  const existingAt = targetAtMap[k];
+  const existingBy = targetByMap[k];
+  const incAt = incomingAt || "";
+  const incBy = isValidPrintUser(incomingBy) ? String(incomingBy).trim() : "";
+  const incMs = toTimeMs(incAt);
+  const extMs = toTimeMs(existingAt);
+
+  if (!existingAt && incAt) {
+    targetAtMap[k] = incAt;
+  } else if (incAt && incMs > extMs) {
+    // Only replace an older timestamp with a strictly newer timestamp
+    targetAtMap[k] = incAt;
+  }
+
+  if (incBy) {
+    // Replace missing/invalid user or update user when incoming stamp is >= existing stamp
+    if (!isValidPrintUser(existingBy) || (incAt && incMs >= extMs)) {
+      targetByMap[k] = incBy;
+    }
+  }
+}
+
+async function runSerializedPartitionTransaction(
+  partId: string,
+  mutator: (state: {
+    keysSet: Set<string>;
+    atMap: Record<string, string>;
+    byMap: Record<string, string>;
+  }) => boolean
+): Promise<void> {
+  const prev = partitionWriteQueue.get(partId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const partRef = doc(db, PRINT_PARTITIONS_COLLECTION, partId);
+      const cached = globalPartitionMap.get(partId);
+      let committedState: { printedKeys: string[]; printedAtMap: Record<string, string>; printedByMap: Record<string, string> } | null = null;
+
+      await runTransaction(db, async (tx) => {
+        const pSnap = await tx.get(partRef);
+        const keysSet = new Set<string>(cached?.printedKeys || []);
+        const atMap: Record<string, string> = { ...(cached?.printedAtMap || {}) };
+        const byMap: Record<string, string> = { ...(cached?.printedByMap || {}) };
+
+        if (pSnap.exists()) {
+          const { keys, atMap: serverAt, byMap: serverBy } = parsePartitionData(pSnap.data());
+          keys.forEach((k) => {
+            keysSet.add(k);
+            mergePrintEntrySafely(k, serverAt[k], serverBy[k], atMap, byMap);
+          });
+        }
+
+        const shouldWrite = mutator({ keysSet, atMap, byMap });
+        if (!shouldWrite) return;
+
+        const finalKeys = Array.from(keysSet);
+        const nowIso = new Date().toISOString();
+        tx.set(partRef, {
+          partitionId: partId,
+          printedKeysJson: JSON.stringify(finalKeys),
+          printedAtJson: JSON.stringify(atMap),
+          printedByJson: JSON.stringify(byMap),
+          count: finalKeys.length,
+          updatedAt: nowIso,
+        });
+        committedState = { printedKeys: finalKeys, printedAtMap: atMap, printedByMap: byMap };
+      });
+
+      if (committedState) {
+        globalPartitionMap.set(partId, committedState);
+      }
+    });
+
+  partitionWriteQueue.set(partId, next);
+  try {
+    await next;
+  } finally {
+    if (partitionWriteQueue.get(partId) === next) {
+      partitionWriteQueue.delete(partId);
+    }
+  }
+}
+
 /**
- * Update Print State across partitions with dual-write to legacy doc
- * Guarantees zero limit bottlenecks, diff partition writes, and 100% backward compatibility
+ * Update Print State across partitions with atomic serialized transactions
+ * Guarantees zero limit bottlenecks, diff partition writes, and zero stale timestamp overwrites
  */
 export async function updatePrintState(
   printedKeys: string[],
@@ -1128,8 +1250,6 @@ export async function updatePrintState(
   unprintedKeys?: string[],
   printedByMap?: Record<string, string>
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
-
   // 1. Group keys by partition bucket
   const partitionBuckets: Record<string, { keys: string[]; map: Record<string, string>; byMap: Record<string, string> }> = {};
   for (const k of printedKeys) {
@@ -1156,60 +1276,64 @@ export async function updatePrintState(
     }
   }
 
-  // Non-destructive partition update with explicit unprint & ghost purge support:
-  const partitionWrites = Object.entries(partitionBuckets).map(async ([partId, data]) => {
-    const existing = globalPartitionMap.get(partId);
-    const existingKeys = existing ? existing.printedKeys : [];
-    const mergedKeysSet = new Set<string>([...existingKeys, ...data.keys]);
-    const mergedMap = { ...(existing ? existing.printedAtMap : {}), ...data.map };
-    const mergedByMap = { ...(existing?.printedByMap || {}), ...data.byMap };
-
-    // Explicitly unprint keys if specified (Strict DOO vs ORA Key Isolation - LOCKED)
-    if (unprintedKeys && unprintedKeys.length > 0) {
-      unprintedKeys.forEach((k) => {
-        mergedKeysSet.delete(k);
-        delete mergedMap[k];
-        delete mergedByMap[k];
-      });
+  const unprintedByPart = new Map<string, string[]>();
+  if (unprintedKeys && unprintedKeys.length > 0) {
+    for (const k of unprintedKeys) {
+      const pId = getPrintPartitionId(k);
+      if (!unprintedByPart.has(pId)) unprintedByPart.set(pId, []);
+      unprintedByPart.get(pId)!.push(k);
     }
+  }
 
-    // Anti-Ghost Guard: Purge all Oct 1 ghost collision keys from part_20000_24999
-    if (partId === "part_20000_24999") {
-      Array.from(mergedKeysSet).forEach((k) => {
-        if (mergedMap[k] === "2026-10-01T15:42:48.544Z") {
-          mergedKeysSet.delete(k);
-          delete mergedMap[k];
-          delete mergedByMap[k];
+  const partitionWrites = Object.entries(partitionBuckets).map(([partId, data]) =>
+    runSerializedPartitionTransaction(partId, ({ keysSet, atMap, byMap }) => {
+      const prevLen = keysSet.size;
+      const prevAtSnap: Record<string, string> = {};
+      const prevBySnap: Record<string, string> = {};
+      for (const k of data.keys) {
+        if (atMap[k]) prevAtSnap[k] = atMap[k];
+        if (byMap[k]) prevBySnap[k] = byMap[k];
+      }
+
+      for (const k of data.keys) {
+        keysSet.add(k);
+        mergePrintEntrySafely(k, data.map[k], data.byMap[k], atMap, byMap);
+      }
+
+      const partUnprinted = unprintedByPart.get(partId);
+      let removedAny = false;
+      if (partUnprinted && partUnprinted.length > 0) {
+        for (const k of partUnprinted) {
+          if (keysSet.delete(k)) removedAny = true;
+          delete atMap[k];
+          delete byMap[k];
         }
-      });
-    }
+      }
 
-    const mergedKeys = Array.from(mergedKeysSet);
+      if (partId === "part_20000_24999") {
+        for (const k of Array.from(keysSet)) {
+          if (atMap[k] === "2026-10-01T15:42:48.544Z") {
+            keysSet.delete(k);
+            delete atMap[k];
+            delete byMap[k];
+            removedAny = true;
+          }
+        }
+      }
 
-    if (existing && existing.printedKeys.length === mergedKeys.length) {
-      const allPresent = existing.printedKeys.every((k) => mergedKeysSet.has(k));
-      const allBySame = Object.entries(data.byMap).every(([k, v]) => existing.printedByMap?.[k] === v);
-      if (allPresent && allBySame) return;
-    }
-
-    const partRef = doc(db, PRINT_PARTITIONS_COLLECTION, partId);
-    await setDoc(partRef, {
-      partitionId: partId,
-      printedKeysJson: JSON.stringify(mergedKeys),
-      printedAtJson: JSON.stringify(mergedMap),
-      printedByJson: JSON.stringify(mergedByMap),
-      count: mergedKeys.length,
-      updatedAt: nowIso,
-    });
-    // Immediately update memory cache
-    globalPartitionMap.set(partId, { printedKeys: mergedKeys, printedAtMap: mergedMap, printedByMap: mergedByMap });
-  });
+      if (removedAny || keysSet.size !== prevLen) return true;
+      for (const k of data.keys) {
+        if (atMap[k] !== prevAtSnap[k] || byMap[k] !== prevBySnap[k]) return true;
+      }
+      return false;
+    })
+  );
 
   await Promise.all(partitionWrites);
 }
 
 /**
- * Toggle Print Status for a single invoice key (Partitioned Fast Write < 50ms)
+ * Toggle Print Status for a single invoice key (Serialized Atomic Partition Transaction)
  */
 export async function updateFakturPrintStatus(
   invoiceKey: string,
@@ -1218,33 +1342,6 @@ export async function updateFakturPrintStatus(
   printedBy?: string | null
 ): Promise<void> {
   const partId = getPrintPartitionId(invoiceKey);
-  const partRef = doc(db, PRINT_PARTITIONS_COLLECTION, partId);
-  const legacyRef = doc(db, APP_DATA_COLLECTION, PRINT_STATE_DOC);
-
-  const cached = globalPartitionMap.get(partId);
-  const pSnap = await getDoc(partRef).catch(() => null);
-  let partKeys = new Set<string>(cached?.printedKeys || []);
-  let partMap: Record<string, string> = { ...(cached?.printedAtMap || {}) };
-  let partByMap: Record<string, string> = { ...(cached?.printedByMap || {}) };
-
-  if (pSnap && pSnap.exists()) {
-    const { keys, atMap, byMap } = parsePartitionData(pSnap.data());
-    keys.forEach((k) => partKeys.add(k));
-    Object.assign(partMap, atMap);
-    Object.assign(partByMap, byMap);
-  }
-
-  if (status) {
-    partKeys.add(invoiceKey);
-    if (printedAt) partMap[invoiceKey] = printedAt;
-    if (printedBy) partByMap[invoiceKey] = printedBy;
-  } else {
-    partKeys.delete(invoiceKey);
-    delete partMap[invoiceKey];
-    delete partByMap[invoiceKey];
-  }
-
-  const nowIso = new Date().toISOString();
 
   // Update in-memory chunks AND track which chunk documents in Firestore need updating
   const chunkDocsToSave = new Set<string>();
@@ -1263,29 +1360,25 @@ export async function updateFakturPrintStatus(
     });
     if (chunkModified) chunkDocsToSave.add(chunkId);
   });
+  if (chunkDocsToSave.size > 0) {
+    scheduleChunkPersistence(chunkDocsToSave);
+  }
 
-  const finalKeys = Array.from(partKeys);
-
-  // Immediately update in-memory cache
-  globalPartitionMap.set(partId, {
-    printedKeys: finalKeys,
-    printedAtMap: partMap,
-    printedByMap: partByMap,
-  });
-
-  // Fast direct partition write (< 30ms!)
-  await setDoc(partRef, {
-    partitionId: partId,
-    printedKeysJson: JSON.stringify(finalKeys),
-    printedAtJson: JSON.stringify(partMap),
-    printedByJson: JSON.stringify(partByMap),
-    count: finalKeys.length,
-    updatedAt: nowIso,
+  await runSerializedPartitionTransaction(partId, ({ keysSet, atMap, byMap }) => {
+    if (status) {
+      keysSet.add(invoiceKey);
+      mergePrintEntrySafely(invoiceKey, printedAt, printedBy, atMap, byMap);
+    } else {
+      keysSet.delete(invoiceKey);
+      delete atMap[invoiceKey];
+      delete byMap[invoiceKey];
+    }
+    return true;
   });
 }
 
 /**
- * Batch update print status for multiple keys across partitions
+ * Batch update print status for multiple keys across partitions (Serialized Atomic Transactions)
  */
 export async function updateFaktursPrintStatusBatch(
   keys: string[],
@@ -1302,8 +1395,6 @@ export async function updateFaktursPrintStatusBatch(
     if (!keysByPartition[partId]) keysByPartition[partId] = [];
     keysByPartition[partId].push(k);
   }
-
-  const nowIso = new Date().toISOString();
 
   // Update in-memory chunks AND track modified chunk documents
   const chunkDocsToSave = new Set<string>();
@@ -1323,50 +1414,21 @@ export async function updateFaktursPrintStatusBatch(
     if (chunkModified) chunkDocsToSave.add(chunkId);
   });
 
-  const partWrites = Object.entries(keysByPartition).map(async ([partId, targetKeys]) => {
-    const partRef = doc(db, PRINT_PARTITIONS_COLLECTION, partId);
-    const cached = globalPartitionMap.get(partId);
-    const pSnap = await getDoc(partRef).catch(() => null);
-    let pKeys = new Set<string>(cached?.printedKeys || []);
-    let pMap: Record<string, string> = { ...(cached?.printedAtMap || {}) };
-    let pByMap: Record<string, string> = { ...(cached?.printedByMap || {}) };
-
-    if (pSnap && pSnap.exists()) {
-      const { keys, atMap, byMap } = parsePartitionData(pSnap.data());
-      keys.forEach((k) => pKeys.add(k));
-      Object.assign(pMap, atMap);
-      Object.assign(pByMap, byMap);
-    }
-
-    targetKeys.forEach((k) => {
-      if (status) {
-        pKeys.add(k);
-        if (printedAt) pMap[k] = printedAt;
-        if (printedBy) pByMap[k] = printedBy;
-      } else {
-        pKeys.delete(k);
-        delete pMap[k];
-        delete pByMap[k];
-      }
-    });
-
-    const finalKeys = Array.from(pKeys);
-    await setDoc(partRef, {
-      partitionId: partId,
-      printedKeysJson: JSON.stringify(finalKeys),
-      printedAtJson: JSON.stringify(pMap),
-      printedByJson: JSON.stringify(pByMap),
-      count: finalKeys.length,
-      updatedAt: nowIso,
-    });
-
-    // Immediately update in-memory cache
-    globalPartitionMap.set(partId, {
-      printedKeys: finalKeys,
-      printedAtMap: pMap,
-      printedByMap: pByMap,
-    });
-  });
+  const partWrites = Object.entries(keysByPartition).map(([partId, targetKeys]) =>
+    runSerializedPartitionTransaction(partId, ({ keysSet, atMap, byMap }) => {
+      targetKeys.forEach((k) => {
+        if (status) {
+          keysSet.add(k);
+          mergePrintEntrySafely(k, printedAt, printedBy, atMap, byMap);
+        } else {
+          keysSet.delete(k);
+          delete atMap[k];
+          delete byMap[k];
+        }
+      });
+      return true;
+    })
+  );
 
   // Debounced background persistence of modified chunks to Firestore
   if (chunkDocsToSave.size > 0) {
