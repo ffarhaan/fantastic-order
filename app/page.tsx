@@ -564,14 +564,14 @@ function dbRowsToFakturRecords(
   return { records, printedSet, printedAtMap, printedByMap };
 }
 
-const IS_APP_MAINTENANCE = false;
+const IS_APP_MAINTENANCE = true;
 
 export default function Home() {
   if (IS_APP_MAINTENANCE) {
     return (
       <MaintenanceScreen
         pageName="Fantastic Order (MBI & MAI)"
-        targetTime="16.50 WIB"
+        targetTime="13.00 WIB"
       />
     );
   }

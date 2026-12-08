@@ -2557,7 +2557,19 @@ export async function GET(req: Request) {
   }
 }
 
+const IS_MAINTENANCE_WRITE_LOCK = true;
+
 export async function POST(req: Request) {
+  if (IS_MAINTENANCE_WRITE_LOCK) {
+    return Response.json(
+      {
+        success: false,
+        maintenance: true,
+        error: "Sistem sedang dalam pemeliharaan (migrasi database) hingga 13.00 WIB.",
+      },
+      { status: 503 }
+    );
+  }
   try {
     const { searchParams } = new URL(req.url);
     const conn = getTiDBClient();
