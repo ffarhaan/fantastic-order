@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, Fragment } from "react";
 import {
   BarChart3,
   Package,
@@ -223,7 +223,7 @@ export default function ParetoAnalysisView({
                         </div>
                         <div className="text-right">
                           <span className="text-base sm:text-lg font-black font-mono text-indigo-600 dark:text-indigo-400">
-                            {c.pct}%
+                            {Number(c.pct || 0).toFixed(1)}%
                           </span>
                           <div className="text-[9px] text-zinc-400 font-mono">Porsi Total</div>
                         </div>
@@ -233,7 +233,7 @@ export default function ParetoAnalysisView({
                       <div className="mt-2.5">
                         <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 mb-1">
                           <span>Kumulatif Pareto</span>
-                          <span className="font-bold text-zinc-700 dark:text-zinc-300">{c.cumPct}%</span>
+                          <span className="font-bold text-zinc-700 dark:text-zinc-300">{Number(c.cumPct || 0).toFixed(1)}%</span>
                         </div>
                         <div className="w-full h-1.5 rounded-full bg-zinc-200 dark:bg-slate-800 overflow-hidden">
                           <div
@@ -364,8 +364,8 @@ export default function ParetoAnalysisView({
                         <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-600 dark:text-indigo-400">
                           {Math.round(p.totalQty).toLocaleString("id-ID")}
                         </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-semibold text-zinc-700 dark:text-zinc-300">
-                          {p.pct}%
+                        <td className="py-2.5 px-3 text-right font-mono font-semibold text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                          {Number(p.pct || 0).toFixed(1)}%
                         </td>
                         <td className="py-2.5 px-3 text-center">
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${badgeColor}`}>
@@ -417,40 +417,40 @@ export default function ParetoAnalysisView({
                   topCustomers.map((c, idx) => {
                     const isExpanded = expandedCustomer === c.name;
                     return (
-                      <tbody key={idx} className="border-b border-zinc-100 dark:border-slate-800/80">
+                      <Fragment key={c.name || idx}>
                         <tr
                           onClick={() => setExpandedCustomer(isExpanded ? null : c.name)}
                           className={`hover:bg-zinc-50/80 dark:hover:bg-slate-800/40 transition cursor-pointer ${
                             isExpanded ? "bg-indigo-50/40 dark:bg-indigo-950/20" : ""
                           }`}
                         >
-                          <td className="py-2.5 px-3 text-center font-mono font-bold text-zinc-400">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-zinc-400 whitespace-nowrap">
                             {idx + 1}
                           </td>
                           <td className="py-2.5 px-3 font-semibold text-zinc-900 dark:text-white">
                             <div className="flex items-center gap-1.5">
                               <span>{c.name}</span>
                               {isExpanded ? (
-                                <ChevronUp className="w-3.5 h-3.5 text-indigo-500" />
+                                <ChevronUp className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
                               ) : (
-                                <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
+                                <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                               )}
                             </div>
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-600 dark:text-indigo-400 whitespace-nowrap">
                             {Math.round(c.totalQty || 0).toLocaleString("id-ID")}
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-zinc-700 dark:text-zinc-300">
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
                             {c.count.toLocaleString("id-ID")} Faktur
                           </td>
-                          <td className="py-2.5 px-3 text-center">
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                            <span className="inline-block whitespace-nowrap px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
                               {c.topProducts && c.topProducts.length > 0
                                 ? `${c.topProducts.length} Produk Populer`
                                 : "Rincian"}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-center">
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
                             {onSelectCustomer && (
                               <button
                                 type="button"
@@ -458,11 +458,11 @@ export default function ParetoAnalysisView({
                                   e.stopPropagation();
                                   onSelectCustomer(c.name);
                                 }}
-                                className="px-2 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-zinc-800 dark:text-zinc-200 text-[10px] font-bold inline-flex items-center gap-1 transition shadow-2xs cursor-pointer"
+                                className="px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-zinc-800 dark:text-zinc-200 text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap transition shadow-2xs cursor-pointer"
                                 title={`Lihat seluruh faktur ${c.name} di Daftar Faktur`}
                               >
                                 <span>Daftar Faktur</span>
-                                <ExternalLink className="w-3 h-3 text-blue-500" />
+                                <ExternalLink className="w-3 h-3 text-blue-500 shrink-0" />
                               </button>
                             )}
                           </td>
@@ -533,7 +533,7 @@ export default function ParetoAnalysisView({
                             </td>
                           </tr>
                         )}
-                      </tbody>
+                      </Fragment>
                     );
                   })
                 )}
