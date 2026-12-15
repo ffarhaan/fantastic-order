@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { Component, ErrorInfo, ReactNode, useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { AppUser } from "@/components/LoginModal";
 import {
   broadcastRealtimeSignal,
@@ -11,7 +11,7 @@ import {
   getCachedMasterCustomers,
   saveCachedMasterCustomers,
   updateCachedCustomerRemarkInIDB,
-  tupleToCustomerRow,
+  normalizeMasterCustomerDataset,
   CustomerRow,
   DashboardMetricRow,
   MasterCustomerDataset,
@@ -222,41 +222,65 @@ interface CustomersViewProps {
 }
 
 function parseMasterCustomerPayload(json: any): MasterCustomerDataset | null {
-  if (!json || !json.tabs) return null;
-  if (!json.cols) return json as MasterCustomerDataset;
-
-  const unpack = (list: any[], tabName: string): CustomerRow[] => {
-    if (!Array.isArray(list)) return [];
-    if (list.length > 0 && Array.isArray(list[0])) {
-      return list.map((tuple, i) => tupleToCustomerRow(tuple, tabName, i));
-    }
-    return list as CustomerRow[];
-  };
-
-  return {
-    version: json.version || "2.1",
-    generatedAt: json.generatedAt || new Date().toISOString(),
-    dashboard: json.dashboard || [],
-    counts: json.counts || {
-      mbi: 3617,
-      mai: 4540,
-      gabungan: 8157,
-      double: 3280,
-      singleMbi: 337,
-      singleMai: 1275,
-    },
-    tabs: {
-      mbi: unpack(json.tabs.mbi, "MASTER CUSTOMER MBI"),
-      mai: unpack(json.tabs.mai, "MASTER CUSTOMER MAI"),
-      gabungan: unpack(json.tabs.gabungan, "CUSTOMER MAI & MBI (pisah)"),
-      double: unpack(json.tabs.double, "CUSTOMER DOUBLE MAI & MBI"),
-      singleMbi: unpack(json.tabs.singleMbi, "SINGLE MBI"),
-      singleMai: unpack(json.tabs.singleMai, "SINGLE MAI"),
-    },
-  };
+  return normalizeMasterCustomerDataset(json);
 }
 
-export default function CustomersView({
+class CustomersErrorBoundary extends Component<
+  { children: ReactNode; onReset?: () => void },
+  { hasError: boolean; errorMsg: string }
+> {
+  constructor(props: { children: ReactNode; onReset?: () => void }) {
+    super(props);
+    this.state = { hasError: false, errorMsg: "" };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMsg: error?.message || "Terjadi kesalahan saat menampilkan Master Customer." };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[CustomersView ErrorBoundary]:", error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="p-6 rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/20 text-center space-y-3">
+          <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto" />
+          <div className="text-sm font-bold text-rose-800 dark:text-rose-200">
+            Gagal merender tampilan Master Customer
+          </div>
+          <p className="text-xs text-rose-700/80 dark:text-rose-300/80 max-w-md mx-auto">
+            {this.state.errorMsg}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              this.setState({ hasError: false, errorMsg: "" });
+              this.props.onReset?.();
+            }}
+            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Muat Ulang Master Customer</span>
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export default function CustomersView(props: CustomersViewProps) {
+  const [resetKey, setResetKey] = useState(0);
+  return (
+    <CustomersErrorBoundary onReset={() => setResetKey((k) => k + 1)}>
+      <CustomersViewContent key={resetKey} {...props} />
+    </CustomersErrorBoundary>
+  );
+}
+
+function CustomersViewContent({
   onSelectCustomerForFilter,
   currentUser,
   initialTab = "dashboard",
@@ -305,7 +329,8 @@ export default function CustomersView({
     if (typeof window !== "undefined") {
       try {
         const saved = localStorage.getItem("cust_hidden_cols_v3");
-        return saved ? JSON.parse(saved) : [];
+        const parsed = saved ? JSON.parse(saved) : [];
+        return Array.isArray(parsed) ? parsed : [];
       } catch {
         return [];
       }
@@ -470,21 +495,22 @@ export default function CustomersView({
     if (debouncedSearch) {
       const q = debouncedSearch.toLowerCase();
       list = list.filter((c) => {
+        if (!c || typeof c !== "object") return false;
         return (
-          (c.name && c.name.toLowerCase().includes(q)) ||
-          (c.customer_id_oracle && c.customer_id_oracle.toLowerCase().includes(q)) ||
-          (c.id && c.id.toLowerCase().includes(q)) ||
-          (c.address && c.address.toLowerCase().includes(q)) ||
-          (c.apj_name && c.apj_name.toLowerCase().includes(q)) ||
-          (c.phone && c.phone.toLowerCase().includes(q)) ||
-          (c.remarks_apotek && c.remarks_apotek.toLowerCase().includes(q))
+          (c.name && String(c.name).toLowerCase().includes(q)) ||
+          (c.customer_id_oracle && String(c.customer_id_oracle).toLowerCase().includes(q)) ||
+          (c.id && String(c.id).toLowerCase().includes(q)) ||
+          (c.address && String(c.address).toLowerCase().includes(q)) ||
+          (c.apj_name && String(c.apj_name).toLowerCase().includes(q)) ||
+          (c.phone && String(c.phone).toLowerCase().includes(q)) ||
+          (c.remarks_apotek && String(c.remarks_apotek).toLowerCase().includes(q))
         );
       });
     }
 
     // Status merchant filter
     if (statusFilter !== "ALL") {
-      list = list.filter((c) => (c.status_merchant || "ACTIVE").toUpperCase() === statusFilter);
+      list = list.filter((c) => String(c?.status_merchant || "ACTIVE").toUpperCase() === statusFilter);
     }
 
     // Remarks Dokumen filter
@@ -542,14 +568,16 @@ export default function CustomersView({
 
     // Optimistic UI Update (<1ms)
     setDataset((prev) => {
-      if (!prev) return prev;
+      if (!prev || !prev.tabs) return prev;
       const nextTabs = { ...prev.tabs };
       const updateList = (list: CustomerRow[]) =>
-        list.map((item) =>
-          item.id === customer.id || item.customer_id_oracle === customer.customer_id_oracle
-            ? { ...item, document_remarks: newRemarks }
-            : item
-        );
+        Array.isArray(list)
+          ? list.map((item) =>
+              item && (item.id === customer.id || item.customer_id_oracle === customer.customer_id_oracle)
+                ? { ...item, document_remarks: newRemarks }
+                : item
+            )
+          : [];
 
       nextTabs.mbi = updateList(nextTabs.mbi);
       nextTabs.mai = updateList(nextTabs.mai);
@@ -1179,13 +1207,14 @@ export default function CustomersView({
                     </tr>
                   ) : (
                     paginatedCustomers.map((c, idx) => {
+                      const rowId = String(c?.id || "-");
                       const rowNum = page * pageSize + idx + 1;
-                      const siaDays = getDaysUntilExpired(c.sia_expired);
-                      const sipaDays = getDaysUntilExpired(c.sipa_expired);
+                      const siaDays = getDaysUntilExpired(c?.sia_expired);
+                      const sipaDays = getDaysUntilExpired(c?.sipa_expired);
 
                       return (
                         <tr
-                          key={c._id || `${c.id}_${idx}`}
+                          key={c?._id || `${rowId}_${idx}`}
                           className="hover:bg-zinc-50/80 dark:hover:bg-zinc-900/40 transition-colors"
                         >
                           {/* Row Number */}
@@ -1195,24 +1224,24 @@ export default function CustomersView({
 
                           {/* Customer ID */}
                           <td className="py-2.5 px-3.5 whitespace-nowrap font-mono font-bold text-zinc-900 dark:text-zinc-100 border-r border-zinc-200 dark:border-zinc-800">
-                            {c.id || "-"}
+                            {rowId}
                           </td>
 
                           {/* Oracle ID */}
                           <td className="py-2.5 px-3 whitespace-nowrap font-mono text-zinc-600 dark:text-zinc-300 border-r border-zinc-200 dark:border-zinc-800">
-                            {c.customer_id_oracle || "-"}
+                            {c?.customer_id_oracle || "-"}
                           </td>
 
                           {/* Nama Apotek */}
                           <td className="py-2.5 px-4 font-bold text-zinc-900 dark:text-zinc-100 border-r border-zinc-200 dark:border-zinc-800">
                             <div className="flex items-center gap-1.5">
-                              <span>{c.name || "-"}</span>
-                              {c.id.startsWith("C.") && (
+                              <span>{c?.name || "-"}</span>
+                              {rowId.startsWith("C.") && (
                                 <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-300 dark:border-blue-800">
                                   MBI
                                 </span>
                               )}
-                              {c.id.startsWith("CMAI") && (
+                              {rowId.startsWith("CMAI") && (
                                 <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800">
                                   MAI
                                 </span>
