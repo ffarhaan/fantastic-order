@@ -18,6 +18,9 @@ import {
   X,
 } from "lucide-react";
 import { ShipmentReturnRecord, FakturRecord } from "@/lib/types";
+import { getRecordInvoiceId, getRecordWarehouse, getReturnPbf } from "@/lib/returns/classify";
+import { collectReturnYears, currentYearJakarta, filterReturnsByYear, parseYearMonth } from "@/lib/returns/dates";
+import YearSelect from "./YearSelect";
 
 interface WeeklyQc2ViewProps {
   returns: ShipmentReturnRecord[];
@@ -29,12 +32,16 @@ const CFG = {
   W_QC2_MAI: 10,
   W_FLOW_ADJ: 14,
   W_QC2_MBI_NEW: 19,
+  // Milestone QC2 di atas terjadi di tahun 2026; hanya ditampilkan/dihitung untuk tahun ini.
   YEAR: 2026,
 };
 
+const MAX_WEEKS = 53;
+
 // Calculate week number from date string
+// Tidak dibatasi 52: akhir Desember bisa jatuh di minggu ke-53. 0 = tanggal tidak terbaca.
 const getWeekNumber = (dateStr: string | null | undefined): number => {
-  if (!dateStr) return 1;
+  if (!dateStr) return 0;
   try {
     let d: Date | null = null;
     if (/^\d{4}-\d{2}-\d{2}/.test(dateStr)) {
@@ -49,10 +56,10 @@ const getWeekNumber = (dateStr: string | null | undefined): number => {
       const startOfYear = new Date(d.getFullYear(), 0, 1);
       const diff = d.getTime() - startOfYear.getTime();
       const oneWeek = 604800000;
-      return Math.max(1, Math.min(52, Math.floor(diff / oneWeek) + 1));
+      return Math.max(1, Math.min(MAX_WEEKS, Math.floor(diff / oneWeek) + 1));
     }
   } catch {}
-  return 1;
+  return 0;
 };
 
 export default function WeeklyQc2View({
@@ -61,6 +68,9 @@ export default function WeeklyQc2View({
 }: WeeklyQc2ViewProps) {
   const [filterRange, setFilterRange] = useState<"all" | "3" | "5" | "10">("all");
   const [selectedWeek, setSelectedWeek] = useState<number | null>(null);
+  const [selectedYear, setSelectedYear] = useState<number>(() => currentYearJakarta());
+  const availableYears = useMemo(() => collectReturnYears(returns), [returns]);
+  const isQc2Year = selectedYear === CFG.YEAR;
 
   // Group records (fakturs) and returns by week
   const weeklyData = useMemo(() => {
@@ -76,7 +86,7 @@ export default function WeeklyQc2View({
       }
     > = {};
 
-    for (let w = 1; w <= 52; w++) {
+    for (let w = 1; w <= MAX_WEEKS; w++) {
       map[w] = {
         week: w,
         mai_cases: 0,
@@ -87,13 +97,12 @@ export default function WeeklyQc2View({
       };
     }
 
-    // Tally returns
-    for (const r of returns) {
+    // Tally returns (tahun terpilih saja)
+    for (const r of filterReturnsByYear(returns, selectedYear)) {
       const w = r.week ? Number(r.week) : getWeekNumber(r.invoice_date || r.report_date || r.created_at);
       if (map[w]) {
         map[w].cases.push(r);
-        const pbf = (r.pbf || "MBI").toUpperCase();
-        if (pbf.includes("MAI")) {
+        if (getReturnPbf(r) === "MAI") {
           map[w].mai_cases++;
         } else {
           map[w].mbi_cases++;
@@ -101,14 +110,17 @@ export default function WeeklyQc2View({
       }
     }
 
-    // Tally invoices from records
+    // Tally invoices (faktur unik) from records — tahun terpilih, gudang dari entity / prefix "MAI-"
+    const seenInv = new Set<string>();
     for (const rec of records) {
       const anyRec = rec as any;
       const dateVal = rec.orderDate || rec.transactionDate || anyRec.order_date || anyRec.transaction_date;
+      if (parseYearMonth(dateVal)?.year !== selectedYear) continue;
       const w = getWeekNumber(dateVal);
-      if (map[w]) {
-        const pbfStr = (anyRec.pbf || anyRec.sourceFile || rec.invoiceNumber || "MBI").toUpperCase();
-        if (pbfStr.includes("MAI")) {
+      const id = getRecordInvoiceId(rec);
+      if (map[w] && id && !seenInv.has(id)) {
+        seenInv.add(id);
+        if (getRecordWarehouse(rec) === "MAI") {
           map[w].mai_invoices++;
         } else {
           map[w].mbi_invoices++;
@@ -118,7 +130,7 @@ export default function WeeklyQc2View({
 
     // Determine current max active week
     let maxW = 1;
-    for (let w = 1; w <= 52; w++) {
+    for (let w = 1; w <= MAX_WEEKS; w++) {
       if (
         map[w].mai_cases > 0 ||
         map[w].mbi_cases > 0 ||
@@ -141,7 +153,9 @@ export default function WeeklyQc2View({
       // Milestones
       let milestone: string | null = null;
       let milestoneColor = "";
-      if (w === CFG.W_QC2_MBI_1) {
+      if (!isQc2Year) {
+        // Milestone QC2 hanya berlaku untuk tahun CFG.YEAR.
+      } else if (w === CFG.W_QC2_MBI_1) {
         milestone = "QC2 MBI-1";
         milestoneColor = "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300";
       } else if (w === CFG.W_QC2_MAI) {
@@ -168,7 +182,7 @@ export default function WeeklyQc2View({
     }
 
     return { list, maxW };
-  }, [returns, records]);
+  }, [returns, records, selectedYear, isQc2Year]);
 
   // QC2 Impact Calculations
   const qc2Impact = useMemo(() => {
@@ -256,6 +270,17 @@ export default function WeeklyQc2View({
 
   return (
     <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <YearSelect value={selectedYear} years={availableYears} onChange={setSelectedYear} />
+      </div>
+
+      {!isQc2Year && (
+        <div className="p-3 rounded-xl border border-amber-500/25 bg-amber-500/10 text-xs text-amber-900 dark:text-amber-200">
+          Milestone &amp; analisis dampak QC2 hanya berlaku untuk tahun {CFG.YEAR}. Tabel mingguan di bawah tetap memakai data tahun {selectedYear}.
+        </div>
+      )}
+
+      {isQc2Year && (<>
       {/* Header Cards: QC2 Milestones Overview */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xs space-y-1">
@@ -393,6 +418,8 @@ export default function WeeklyQc2View({
           </div>
         </div>
       </div>
+
+      </>)}
 
       {/* Weekly Table Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">

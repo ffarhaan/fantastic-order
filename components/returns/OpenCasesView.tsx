@@ -18,6 +18,7 @@ import {
   Package,
 } from "lucide-react";
 import { ShipmentReturnRecord } from "@/lib/types";
+import { todayJakarta } from "@/lib/returns/dates";
 import { broadcastRealtimeSignal } from "@/lib/firestoreService";
 
 interface OpenCasesViewProps {
@@ -172,7 +173,7 @@ export default function OpenCasesView({
     setUpdatingId(target.id);
     setConfirmResolveCase(null);
     try {
-      const today = new Date().toISOString().split("T")[0];
+      const today = todayJakarta();
       const res = await fetch("/api/tidb?action=update_return", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

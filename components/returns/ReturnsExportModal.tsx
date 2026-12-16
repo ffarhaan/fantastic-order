@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import * as XLSX from "xlsx";
 import { ShipmentReturnRecord } from "@/lib/types";
+import { todayJakarta } from "@/lib/returns/dates";
 import {
   Download,
   FileSpreadsheet,
@@ -315,7 +316,7 @@ export default function ReturnsExportModal({
         );
       }
 
-      const todayStr = new Date().toISOString().split("T")[0];
+      const todayStr = todayJakarta();
       const suffixMap: Record<typeof mode, string> = {
         FULL_SYSTEM: "Keseluruhan_Sistem",
         CURRENT_SCREEN: "Sesuai_Filter_Layar",

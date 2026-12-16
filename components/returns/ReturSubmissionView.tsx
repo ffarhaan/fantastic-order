@@ -22,6 +22,7 @@ import {
   ArrowRight,
 } from "lucide-react";
 import { FakturRecord } from "@/lib/types";
+import { currentYearJakarta } from "@/lib/returns/dates";
 import { broadcastRealtimeSignal, broadcastNewComplaint } from "@/lib/firestoreService";
 
 export interface ReturnRequestItem {
@@ -771,7 +772,7 @@ export default function ReturSubmissionView({
               <div className="flex items-center justify-between">
                 <h3 className="text-base sm:text-lg font-black text-zinc-900 dark:text-white tracking-tight flex items-center gap-2">
                   <FileText className="w-5 h-5 text-blue-500" />
-                  <span>Form Pengajuan Retur Barang 2026</span>
+                  <span>Form Pengajuan Retur Barang {currentYearJakarta()}</span>
                 </h3>
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300">
                   Apotek → Distribusi

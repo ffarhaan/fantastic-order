@@ -28,7 +28,9 @@ import {
 import * as XLSX from "xlsx";
 import { ShipmentReturnRecord } from "@/lib/types";
 import { parsePersonNames } from "@/lib/personnelUtils";
-import { classifyReasonCategory, ReturnReasonCategory } from "./MonthlyReportView";
+import { classifyReasonCategory, type ReturnReasonCategory } from "@/lib/returns/classify";
+import { collectReturnYears, currentYearJakarta, filterReturnsByYear, todayJakarta } from "@/lib/returns/dates";
+import YearSelect from "./YearSelect";
 
 // 4 Kategori Kendala Fisik Utama Pengiriman (Zero-Assumption & Non-Destructive)
 export const PRIMARY_4_PHYSICAL_REASONS = [
@@ -99,19 +101,20 @@ interface AnalisisViewProps {
   onSelectPerson?: (person: string) => void;
 }
 
+// Nama bulan saja; tahun ditambahkan dari tahun terpilih (selectedYear) saat ditampilkan.
 const MONTH_NAMES: Record<number, string> = {
-  1: "Januari 2026",
-  2: "Februari 2026",
-  3: "Maret 2026",
-  4: "April 2026",
-  5: "Mei 2026",
-  6: "Juni 2026",
-  7: "Juli 2026",
-  8: "Agustus 2026",
-  9: "September 2026",
-  10: "Oktober 2026",
-  11: "November 2026",
-  12: "Desember 2026",
+  1: "Januari",
+  2: "Februari",
+  3: "Maret",
+  4: "April",
+  5: "Mei",
+  6: "Juni",
+  7: "Juli",
+  8: "Agustus",
+  9: "September",
+  10: "Oktober",
+  11: "November",
+  12: "Desember",
 };
 
 // Consistent semantic colors per error reason + fallback palette
@@ -231,13 +234,18 @@ function describeDonutSlice(
 }
 
 export default function AnalisisView({
-  returns = [],
+  returns: allYearsReturns = [],
   selectedMonth: propMonth,
   selectedWeek: propWeek,
   onMonthChange,
   onWeekChange,
   onSelectPerson,
 }: AnalisisViewProps) {
+  // Tahun analisis (default = tahun berjalan WIB). Bulan & minggu di bawah hanya untuk tahun ini,
+  // sehingga kasus tahun lain tidak tercampur ke bulan/minggu yang sama.
+  const [selectedYear, setSelectedYear] = useState<number>(() => currentYearJakarta());
+  const availableYears = useMemo(() => collectReturnYears(allYearsReturns), [allYearsReturns]);
+  const returns = useMemo(() => filterReturnsByYear(allYearsReturns, selectedYear), [allYearsReturns, selectedYear]);
   const [localMonth, setLocalMonth] = useState<string>("ALL");
   const [localWeek, setLocalWeek] = useState<string>("ALL");
   const [categoryScope, setCategoryScope] = useState<"ALL" | ReturnReasonCategory>("operational");
@@ -640,7 +648,7 @@ export default function AnalisisView({
       else if (categoryScope === "damage") parts.push("💥 Kasus Damage");
     }
     if (activeMonth !== "ALL") {
-      parts.push(MONTH_NAMES[Number(activeMonth)] || `Bulan ${activeMonth}`);
+      parts.push(MONTH_NAMES[Number(activeMonth)] ? `${MONTH_NAMES[Number(activeMonth)]} ${selectedYear}` : `Bulan ${activeMonth}`);
     }
     if (activeWeek !== "ALL") {
       const rng = parseWeekFilterRange(activeWeek, availableWeeksList[0] || 45);
@@ -661,7 +669,7 @@ export default function AnalisisView({
       parts.push(scopeLabels[statusScope] || statusScope);
     }
     return parts.length > 0 ? parts.join(" • ") : "Semua periode (Real-Time Database)";
-  }, [activeMonth, activeWeek, statusScope, categoryScope, reasonScope, availableWeeksList]);
+  }, [activeMonth, activeWeek, statusScope, categoryScope, reasonScope, availableWeeksList, selectedYear]);
 
   // Drill-down Rows: Filter 100% Real Database Cases for Clicked Reason
   const drillDownRows = useMemo(() => {
@@ -733,7 +741,7 @@ export default function AnalisisView({
     const cleanReason = (drillDownModal.reasonName || "Kasus").replace(/[^a-zA-Z0-9]/g, "_");
     XLSX.writeFile(
       wb,
-      `Bukti_Kasus_${drillDownModal.pbf}_${cleanReason}_${new Date().toISOString().split("T")[0]}.xlsx`
+      `Bukti_Kasus_${drillDownModal.pbf}_${cleanReason}_${todayJakarta()}.xlsx`
     );
   };
 
@@ -981,6 +989,8 @@ export default function AnalisisView({
               <span>Filter Analisis:</span>
             </div>
 
+            <YearSelect value={selectedYear} years={availableYears} onChange={setSelectedYear} />
+
             {/* Filter Bulan */}
             <div className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-50 dark:bg-slate-950 rounded-xl border border-zinc-200 dark:border-slate-800 text-xs">
               <Calendar className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
@@ -1003,7 +1013,7 @@ export default function AnalisisView({
                       value={String(m)}
                       className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white"
                     >
-                      {MONTH_NAMES[m]} ({cnt.toLocaleString("id-ID")} Kasus)
+                      {MONTH_NAMES[m]} {selectedYear} ({cnt.toLocaleString("id-ID")} Kasus)
                     </option>
                   );
                 })}

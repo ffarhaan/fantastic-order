@@ -13,6 +13,7 @@ import {
   normalize,
   calculateDominantCategory,
   getDkLk,
+  ensureParserMastersLoaded,
 } from "@/lib/parser";
 import { FakturRecord, FirestoreFakturDoc, InvoiceProgression, FakturGroup, UploadNotification, ActiveUserPresence } from "@/lib/types";
 import {
@@ -333,6 +334,19 @@ function resolveBestPrintProof(
     isStale: bestIsStale,
     hasValidUser: false,
   };
+}
+
+// Gabungkan permintaan GET yang identik dan berdekatan (mis. efek yang berjalan dua kali saat login)
+// menjadi SATU request jaringan. Hasil dipakai ulang selama windowMs. Tidak dipakai untuk request "fresh".
+const sharedGetJsonCache = new Map<string, { ts: number; promise: Promise<any> }>();
+function sharedGetJson(url: string, windowMs = 5000): Promise<any> {
+  const now = Date.now();
+  const hit = sharedGetJsonCache.get(url);
+  if (hit && now - hit.ts < windowMs) return hit.promise;
+  const promise = fetch(url).then((r) => r.json());
+  sharedGetJsonCache.set(url, { ts: now, promise });
+  promise.catch(() => sharedGetJsonCache.delete(url));
+  return promise;
 }
 
 function dbRowsToFakturRecords(
@@ -951,8 +965,7 @@ function HomeContent() {
     const now = Date.now();
     if (now - lastDashboardReturnStatsTsRef.current < 60000) return;
     lastDashboardReturnStatsTsRef.current = now;
-    fetch("/api/tidb?action=returns&limit=1&stats_only=1")
-      .then((r) => r.json())
+    sharedGetJson("/api/tidb?action=returns&limit=1&stats_only=1")
       .then((d) => {
         if (d.success && d.stats) {
           setReturnsOverviewStats({
@@ -1592,8 +1605,7 @@ const handleCancelQcOrder = useCallback(async (
     }, "MBI");
 
     try {
-      fetch("/api/tidb?action=get_checkers&warehouse=MBI")
-        .then((r) => r.json())
+      sharedGetJson("/api/tidb?action=get_checkers&warehouse=MBI")
         .then((d) => {
           if (d.success && d.data) {
             setCheckerMapMbi((prev) => ({ ...prev, ...d.data }));
@@ -1633,8 +1645,7 @@ const handleCancelQcOrder = useCallback(async (
     }, "MAI");
 
     try {
-      fetch("/api/tidb?action=get_checkers&warehouse=MAI")
-        .then((r) => r.json())
+      sharedGetJson("/api/tidb?action=get_checkers&warehouse=MAI")
         .then((d) => {
           if (d.success && d.data) {
             setCheckerMapMai((prev) => ({ ...prev, ...d.data }));
@@ -2093,9 +2104,31 @@ function sanitizeDuplicateCompositeDocs(docs: FirestoreFakturDoc[]): FirestoreFa
   const keysToRemove = new Set<string>();
   const migratedDocs: FirestoreFakturDoc[] = [];
 
+  // Pembersih kembaran retur ORA tanpa "-1P" (mis. MAI-72726 di samping MAI-72726-1P) di cache browser.
+  // Hanya membuang baris yang TIDAK PERNAH berasal dari server (row_updated 0) bila kembaran "-1P"-nya ada dari server
+  // dengan No SO dan nilai yang sama persis, dan pelanggannya ORA. Pasangan DOO vs ORA asli dari server
+  // (keduanya row_updated > 0) tidak pernah disentuh (LOCKED_RULES 1.A). Status cetak tidak diubah.
+  const sameMoney = (a: unknown, b: unknown) => Math.abs(Number(a || 0) - Number(b || 0)) < 0.005;
+  const docTotal = (x: FirestoreFakturDoc) => (x as any).total_harga ?? (x.extra as any)?.total_harga;
+  const docRowUpdated = (x: FirestoreFakturDoc) => Number((x as any).row_updated || (x.extra as any)?.row_updated || 0);
   for (const d of byKey.values()) {
     const k = getAuthoritativeDocKey(d);
-    if (!k.includes("__")) continue;
+    if (!k || k.includes("__") || k.endsWith("-1P")) continue;
+    const twin = byKey.get(`${k}-1P`);
+    if (!twin) continue;
+    const cust = String(d.customer_name || d.extra?.nama_pelanggan || "");
+    const twinCust = String(twin.customer_name || twin.extra?.nama_pelanggan || "");
+    if (!(isOraCustomer(cust) || isOraCustomer(twinCust))) continue;
+    if (docRowUpdated(d) !== 0 || docRowUpdated(twin) <= 0) continue;
+    const so = String(d.no_sales_order || "").trim();
+    if (!so || so === "-" || so !== String(twin.no_sales_order || "").trim()) continue;
+    if (!sameMoney(docTotal(d), docTotal(twin))) continue;
+    keysToRemove.add(k);
+  }
+
+  for (const d of byKey.values()) {
+    const k = getAuthoritativeDocKey(d);
+    if (!k.includes("__") || keysToRemove.has(k)) continue;
 
     const [prefix] = k.split("__");
     const cleanInv = prefix.replace(/^MAI-/i, "").replace(/-1P$/i, "");
@@ -2147,6 +2180,14 @@ function sanitizeDuplicateCompositeDocs(docs: FirestoreFakturDoc[]): FirestoreFa
         };
         migratedDocs.push(migrated);
         byKey.set(repairedKey, migrated);
+      } else if (repairedKey !== k) {
+        // Versi yang sudah dibetulkan (mis. MAI-48106-1P__3168253) sudah ada: baris mentah MAI-48106__3168253
+        // dengan No SO dan nilai yang sama adalah kembaran dari transaksi yang sama, jadi tidak ditampilkan dua kali.
+        const repairedDoc = byKey.get(repairedKey)!;
+        const compSO = String(d.no_sales_order || "").trim();
+        if (compSO && compSO === String(repairedDoc.no_sales_order || "").trim() && sameMoney(docTotal(d), docTotal(repairedDoc))) {
+          keysToRemove.add(k);
+        }
       }
     }
   }
@@ -2575,7 +2616,14 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             localStorage.removeItem("faktur_pareto_cache_v1_MAI");
           } catch {}
         }
-        const cached = await getLocalCachedFakturs();
+        // Baca cache lokal sambil menunggu data master (kategori apotek, DK/LK, kategori produk) siap.
+        const [cached] = await Promise.all([
+          getLocalCachedFakturs(),
+          ensureParserMastersLoaded().catch((e) => {
+            console.warn("[parser] Gagal memuat data master:", e);
+            showToast("⚠️ Data master apotek/produk gagal dimuat. Muat ulang halaman bila kategori tampak salah.");
+          }),
+        ]);
         if (cached?.paretoCache) {
           cachedParetoRef.current = cached.paretoCache;
         }
@@ -3408,6 +3456,8 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
       const { keys, status, printedAt, printedBy } = signal;
       if (!keys || keys.length === 0) return;
+      // LOCKED_RULES.md Sec 1.B.2 (Anti-Unprint): sinyal unprint diabaikan, tanda cetak tidak pernah dicabut.
+      if (!status) return;
 
       setPrintedInvoices((prev) => {
         const next = new Set(prev);
@@ -3704,7 +3754,6 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         showToast(`🔒 Faktur ${group.invoiceKey} sudah Done Print dan tidak dapat di-unprint.`);
         return;
       }
-      const willBePrinted = true;
       lastPrintActionTimeRef.current = Date.now();
       // Strict Key Isolation: use group.invoiceKey directly (DOO uses '20078', ORA uses '20078-1P')
       const targetKey = group.invoiceKey;
@@ -3714,24 +3763,21 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       // 1. Optimistic Local Update - strictly targetKey only
       setPrintedInvoices((prev) => {
         const next = new Set(prev);
-        if (willBePrinted) next.add(targetKey);
-        else next.delete(targetKey);
+        next.add(targetKey);
         printedInvoicesRef.current = next;
         return next;
       });
 
       setPrintedAtMap((prev) => {
         const next = { ...prev };
-        if (willBePrinted) next[targetKey] = nowIso;
-        else delete next[targetKey];
+        next[targetKey] = nowIso;
         printedAtMapRef.current = next;
         return next;
       });
 
       setPrintedByMap((prev) => {
         const next = { ...prev };
-        if (willBePrinted) next[targetKey] = currentUserName;
-        else delete next[targetKey];
+        next[targetKey] = currentUserName;
         printedByMapRef.current = next;
         return next;
       });
@@ -3746,15 +3792,15 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         currentFakturDocsRef.current.forEach((d) => {
           const k = getAuthoritativeDocKey(d);
           if (k === targetKey) {
-            d.status_cetak = willBePrinted;
-            d.printed_at = willBePrinted ? nowIso : null;
-            d.printed_by = willBePrinted ? currentUserName : null;
+            d.status_cetak = true;
+            d.printed_at = nowIso;
+            d.printed_by = currentUserName;
             const cachedEntry = docRecordsCacheMap.get(d);
             if (cachedEntry?.recs) {
               for (const rec of cachedEntry.recs) {
-                rec.status_cetak = willBePrinted;
-                rec.printed_at = willBePrinted ? nowIso : null;
-                rec.printed_by = willBePrinted ? currentUserName : null;
+                rec.status_cetak = true;
+                rec.printed_at = nowIso;
+                rec.printed_by = currentUserName;
               }
             }
             docRecordsCacheMap.delete(d);
@@ -3763,18 +3809,14 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       }
 
       // INSTANT OPTIMISTIC TOAST (< 1ms immediate feedback upon click or spacebar)
-      showToast(
-        willBePrinted
-          ? `✓ Faktur ${targetKey} ditandai SUDAH dicetak.`
-          : `↩ Faktur ${targetKey} dikembalikan ke BELUM dicetak.`
-      );
+      showToast(`✓ Faktur ${targetKey} ditandai SUDAH dicetak.`);
 
       // Ultra-Fast Walkie-Talkie Signal (< 20ms broadcast to all peer laptops!)
       broadcastPrintSignal(
         [targetKey],
-        willBePrinted,
-        willBePrinted ? nowIso : null,
-        willBePrinted ? currentUserName : null,
+        true,
+        nowIso,
+        currentUserName,
         deviceIdRef.current
       );
 
@@ -3782,22 +3824,22 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       try {
         await updateFakturPrintStatus(
           targetKey,
-          willBePrinted,
-          willBePrinted ? nowIso : null,
-          willBePrinted ? currentUserName : null
+          true,
+          nowIso,
+          currentUserName
         );
         syncPrintStatusToTiDBBackground(
           [targetKey],
-          willBePrinted,
-          willBePrinted ? nowIso : null,
-          willBePrinted ? currentUserName : null
+          true,
+          nowIso,
+          currentUserName
         );
         recordActivityLog({
-          action_type: willBePrinted ? "PRINT_FAKTUR" : "UNPRINT_FAKTUR",
+          action_type: "PRINT_FAKTUR",
           module: "FAKTUR",
           target_id: targetKey,
-          details: `${willBePrinted ? "Menandai cetak" : "Membatalkan cetak"} faktur ${targetKey}`,
-          metadata: { invoiceKey: targetKey, printed: willBePrinted },
+          details: `Menandai cetak faktur ${targetKey}`,
+          metadata: { invoiceKey: targetKey, printed: true },
         });
       } catch (err) {
         console.error("Print toggle sync error:", err);
@@ -4009,11 +4051,24 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
   }, [baseGroups]);
 
   // 4. Dynamic Print & Override-Aware Groups (Lightning-fast shallow projection, takes <1ms)
+  // Hasil grouped sebelumnya, dipakai untuk pembaruan bertahap saat hanya status cetak beberapa faktur yang berubah
+  // (mis. klik Done Print). Logika per faktur (isStale, hasValidUser, validasi Butir 8) TIDAK berubah.
+  const groupedPrevRef = useRef<{
+    base: FakturGroup[];
+    catOv: Record<string, string>;
+    dkOv: Record<string, string>;
+    printed: Set<string>;
+    at: Record<string, string>;
+    by: Record<string, string>;
+    result: FakturGroup[];
+    indexByKey: Map<string, number[]>;
+  } | null>(null);
+
   const grouped = useMemo<FakturGroup[]>(() => {
     const hasCatOverrides = Object.keys(categoryOverrides).length > 0;
     const hasDkLkOverrides = Object.keys(dklkOverrides).length > 0;
 
-    return baseGroups.map((g) => {
+    const computeGroup = (g: FakturGroup): FakturGroup => {
       const docStatus = Boolean((g as any)._docStatusCetak);
       const docPAt = (g as any)._docPrintedAt || null;
       const docPBy = (g as any)._docPrintedBy || null;
@@ -4081,7 +4136,77 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       const desc = Object.getOwnPropertyDescriptor(g, "items");
       if (desc) Object.defineProperty(nextGroup, "items", desc);
       return nextGroup;
-    });
+    };
+
+    // Jalur cepat: data faktur & override sama, hanya peta status cetak yang berganti.
+    const prev = groupedPrevRef.current;
+    if (
+      prev &&
+      prev.base === baseGroups &&
+      prev.catOv === categoryOverrides &&
+      prev.dkOv === dklkOverrides
+    ) {
+      const changed = new Set<string>();
+      const LIMIT = 2000;
+      let tooMany = false;
+      const mark = (k: string) => {
+        changed.add(k);
+        if (changed.size > LIMIT) tooMany = true;
+      };
+      {
+        printedInvoices.forEach((k) => { if (!tooMany && !prev.printed.has(k)) mark(k); });
+        if (!tooMany) prev.printed.forEach((k) => { if (!tooMany && !printedInvoices.has(k)) mark(k); });
+      }
+      if (!tooMany) {
+        for (const k in printedAtMap) { if (printedAtMap[k] !== prev.at[k]) { mark(k); if (tooMany) break; } }
+        if (!tooMany) for (const k in prev.at) { if (!(k in printedAtMap)) { mark(k); if (tooMany) break; } }
+      }
+      if (!tooMany) {
+        for (const k in printedByMap) { if (printedByMap[k] !== prev.by[k]) { mark(k); if (tooMany) break; } }
+        if (!tooMany) for (const k in prev.by) { if (!(k in printedByMap)) { mark(k); if (tooMany) break; } }
+      }
+      if (!tooMany) {
+        // Simpan SALINAN supaya perubahan langsung (mutasi) pada Set/objek asli tidak membuat perubahan terlewat.
+        prev.printed = new Set(printedInvoices);
+        prev.at = { ...printedAtMap };
+        prev.by = { ...printedByMap };
+        if (changed.size === 0) return prev.result;
+        let next: FakturGroup[] | null = null;
+        for (const k of Array.from(changed)) {
+          const idxs = prev.indexByKey.get(k);
+          if (!idxs) continue;
+          for (const i of idxs) {
+            const updated = computeGroup(baseGroups[i]);
+            if (updated !== prev.result[i]) {
+              if (next === null) next = prev.result.slice();
+              next[i] = updated;
+            }
+          }
+        }
+        if (next !== null) prev.result = next;
+        return prev.result;
+      }
+    }
+
+    const result = baseGroups.map(computeGroup);
+    const indexByKey = new Map<string, number[]>();
+    for (let i = 0; i < baseGroups.length; i++) {
+      const k = baseGroups[i].key;
+      const arr = indexByKey.get(k);
+      if (arr) arr.push(i);
+      else indexByKey.set(k, [i]);
+    }
+    groupedPrevRef.current = {
+      base: baseGroups,
+      catOv: categoryOverrides,
+      dkOv: dklkOverrides,
+      printed: new Set(printedInvoices),
+      at: { ...printedAtMap },
+      by: { ...printedByMap },
+      result,
+      indexByKey,
+    };
+    return result;
   }, [baseGroups, printedInvoices, printedAtMap, printedByMap, categoryOverrides, dklkOverrides]);
 
   // 5A. Workspace Stats (Penuh & Independen - Mengikuti Gudang MBI / MAI yang aktif!)
@@ -4769,6 +4894,14 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
   pageDataRef.current = pageData;
   totalPagesRef.current = totalPages;
+
+  // Jika halaman aktif menjadi kosong (mis. baris terakhir di halaman terakhir baru saja di-Done Print
+  // pada tab Belum Terprint), pindah otomatis ke halaman terakhir yang masih berisi data.
+  useEffect(() => {
+    if (page > 0 && page > totalPages - 1) {
+      setPage(Math.max(0, totalPages - 1));
+    }
+  }, [page, totalPages]);
   togglePrintRef.current = togglePrint;
   toggleExpandRef.current = toggleExpand;
 
@@ -4919,6 +5052,10 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       if (isInput) return;
       if (showApotekModalRef.current || showProductModalRef.current || showChangelogModalRef.current || showExportModalRef.current) return;
       if ((filterRef.current as any) === "report_qc") return;
+
+      // Kombinasi Ctrl/Cmd/Alt milik browser (Ctrl+F cari, Ctrl+L, Ctrl+P, dst.) tidak dibajak.
+      // Pengecualian sesuai LOCKED_RULES F: Ctrl+C / Cmd+C tetap menyalin isi sel aktif.
+      if ((e.ctrlKey || e.metaKey || e.altKey) && !((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C"))) return;
 
       const currentPages = pageDataRef.current;
       const maxRow = Math.max(0, currentPages.length - 1);

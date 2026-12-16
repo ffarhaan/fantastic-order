@@ -3,6 +3,24 @@
 import { useMemo, useState } from "react";
 import { ShipmentReturnRecord, FakturRecord } from "@/lib/types";
 import {
+  classifyReasonCategory,
+  getRecordInvoiceId,
+  getRecordWarehouse,
+  getReturnPbf,
+  isRejectedReturn,
+  type ReturnReasonCategory,
+} from "@/lib/returns/classify";
+import {
+  collectReturnYears,
+  extractReturnMonth,
+  currentMonthJakarta,
+  currentYearJakarta,
+  extractRecordYearMonth,
+  filterReturnsByYear,
+} from "@/lib/returns/dates";
+import TrendChart, { ChartLegend, ChartStyleToggle, MONTH_FULL, useChartStyle, type TrendSeries } from "./TrendChart";
+import YearSelect from "./YearSelect";
+import {
   Calendar,
   TrendingDown,
   TrendingUp,
@@ -33,56 +51,13 @@ interface MonthlyReportViewProps {
   onSelectReturn?: (r: ShipmentReturnRecord) => void;
 }
 
-export type ReturnReasonCategory = "operational" | "ed" | "damage";
+// Klasifikasi alasan dipusatkan di lib/returns/classify.ts (pencocokan kata utuh untuk "ED").
+// Diekspor ulang di sini agar import lama dari "./MonthlyReportView" tetap berfungsi.
+export { classifyReasonCategory };
+export type { ReturnReasonCategory };
 
-/**
- * Mengklasifikasikan alasan shipment return ke dalam 3 kelompok utama:
- * 1. "operational": Kesalahan fisik/picking/packing/pengiriman gudang (salah, kurang, lebih, tertinggal, salah SKU, dll)
- * 2. "ed": Masalah Expired Date / Kadaluarsa (ED < 1 tahun, kadaluarsa pabrik)
- * 3. "damage": Masalah kerusakan fisik produk/kemasan (damage on delivery, pecah, penyok, bocor, kemasan rusak, seal rusak)
- */
-export function classifyReasonCategory(reason?: string | null): ReturnReasonCategory {
-  const r = (reason || "").trim().toLowerCase();
-  if (r.includes("ed") || r.includes("kadaluarsa") || r.includes("expire")) {
-    return "ed";
-  }
-  if (
-    r.includes("damage") ||
-    r.includes("rusak") ||
-    r.includes("bocor") ||
-    r.includes("penyok") ||
-    r.includes("pecah") ||
-    r.includes("seal")
-  ) {
-    return "damage";
-  }
-  return "operational";
-}
-
-/**
- * Ekstraksi angka bulan (1-12) dari data return dengan presisi
- */
-export function extractReturnMonth(r: ShipmentReturnRecord): number {
-  if (r.month && Number(r.month) >= 1 && Number(r.month) <= 12) {
-    return Number(r.month);
-  }
-  const dateStr = r.report_date || r.invoice_date || r.created_at;
-  if (!dateStr) return 0;
-  try {
-    if (/^\d{4}-\d{2}-\d{2}/.test(dateStr)) {
-      return parseInt(dateStr.slice(5, 7), 10);
-    }
-    if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}/.test(dateStr)) {
-      const parts = dateStr.split(/[\/\-]/);
-      return parseInt(parts[1], 10);
-    }
-    const d = new Date(dateStr);
-    if (!isNaN(d.getTime())) {
-      return d.getMonth() + 1;
-    }
-  } catch {}
-  return 0;
-}
+// Ekstraksi bulan dipindah ke lib/returns/dates.ts (diekspor ulang untuk kompatibilitas).
+export { extractReturnMonth };
 
 export const MONTH_NAMES = [
   "",
@@ -100,23 +75,13 @@ export const MONTH_NAMES = [
   "Desember",
 ];
 
-// Historical known total invoice volumes per month (Oracle system level)
-export const KNOWN_INVOICE_VOLUMES: Record<number, { mai: number; mbi: number }> = {
-  1: { mai: 5150, mbi: 5011 },
-  2: { mai: 5475, mbi: 5461 },
-  3: { mai: 5620, mbi: 4870 },
-  4: { mai: 6320, mbi: 7151 },
-  5: { mai: 6441, mbi: 8255 },
-  6: { mai: 6566, mbi: 9195 },
-  7: { mai: 6591, mbi: 10532 },
-  8: { mai: 5832, mbi: 9680 },
-  9: { mai: 6380, mbi: 8711 },
-  10: { mai: 4101, mbi: 9801 },
-  11: { mai: 1978, mbi: 5014 },
-  12: { mai: 2500, mbi: 6000 },
-};
+// Historical known total invoice volumes per month (Oracle system level) — HANYA data tahun 2026.
+// Dipakai sebagai cadangan penyebut error rate hanya untuk tahun 2026 dan hanya bila faktur
+// bulan itu tidak ada sama sekali di memori. Tahun lain tidak pernah memakai tabel ini.
+export { KNOWN_INVOICE_VOLUMES_YEAR, KNOWN_INVOICE_VOLUMES } from "@/lib/returns/invoiceVolume";
+import { KNOWN_INVOICE_VOLUMES_YEAR, KNOWN_INVOICE_VOLUMES, invoiceDenominatorForMonths, describeInvoiceSources } from "@/lib/returns/invoiceVolume";
 
-// Backward-compatibility export
+// Backward-compatibility export (angka benchmark tahun 2026; tidak dipakai untuk perhitungan)
 export const MONTHLY_BENCHMARKS = [
   { month: 1, name: "JANUARI", mai_approve: 13, mai_inv: 5150, mai_reject: 1, mbi_approve: 84, mbi_inv: 5011, mbi_reject: 15 },
   { month: 2, name: "FEBRUARI", mai_approve: 8, mai_inv: 5475, mai_reject: 4, mbi_approve: 106, mbi_inv: 5461, mbi_reject: 8 },
@@ -131,6 +96,10 @@ export const MONTHLY_BENCHMARKS = [
   { month: 11, name: "NOVEMBER", mai_approve: 40, mai_inv: 1978, mai_reject: 2, mbi_approve: 109, mbi_inv: 5014, mbi_reject: 41 },
   { month: 12, name: "DESEMBER", mai_approve: 0, mai_inv: 2500, mai_reject: 0, mbi_approve: 0, mbi_inv: 6000, mbi_reject: 0 },
 ];
+
+function formatRateOrDash(v: number | null | undefined): string {
+  return v === null || v === undefined ? "-" : `${v.toFixed(2)}%`;
+}
 
 export default function MonthlyReportView({
   returns = [],
@@ -155,6 +124,13 @@ export default function MonthlyReportView({
   const [chartPbf, setChartPbf] = useState<"ALL" | "MBI" | "MAI">("ALL");
   const [chartMetric, setChartMetric] = useState<"count" | "rate">("count");
   const [hoveredMonth, setHoveredMonth] = useState<number | null>(null);
+  const [chartStyle, setChartStyle] = useChartStyle("fo_chart_style_shipment");
+
+  // ─── TAHUN LAPORAN (default = tahun berjalan WIB, pilihan = tahun yang ada di data) ───
+  const [selectedYear, setSelectedYear] = useState<number>(() => currentYearJakarta());
+  const availableYears = useMemo(() => collectReturnYears(returns), [returns]);
+  const yearReturns = useMemo(() => filterReturnsByYear(returns, selectedYear), [returns, selectedYear]);
+  const isCurrentYear = selectedYear === currentYearJakarta();
 
   // ─── HITUNG DATA BULANAN 100% DINAMIS DARI DATA KASUS RIIL ───
   const { monthlyData, monthCasesMap, overallStats } = useMemo(() => {
@@ -164,13 +140,11 @@ export default function MonthlyReportView({
       casesMap[m] = { MAI: [], MBI: [] };
     }
 
-    // Kelompokkan setiap kasus riil ke bulan dan PBF yang sesuai
-    for (const r of returns) {
+    // Kelompokkan setiap kasus riil (tahun terpilih saja) ke bulan dan PBF yang sesuai
+    for (const r of yearReturns) {
       const m = extractReturnMonth(r);
       if (m >= 1 && m <= 12) {
-        const pbfStr = (r.pbf || "MBI").toUpperCase();
-        const pbfKey = pbfStr.includes("MAI") ? "MAI" : "MBI";
-        casesMap[m][pbfKey].push(r);
+        casesMap[m][getReturnPbf(r)].push(r);
       }
     }
 
@@ -182,35 +156,23 @@ export default function MonthlyReportView({
 
     if (records && records.length > 0) {
       for (const rec of records) {
-        const anyRec = rec as any;
-        const dateVal = rec.orderDate || rec.transactionDate || anyRec.order_date || anyRec.transaction_date;
-        if (!dateVal || dateVal === "-" || dateVal === "#N/A") continue;
-        let m = 0;
-        if (/^\d{4}-\d{2}-\d{2}/.test(dateVal)) {
-          m = parseInt(dateVal.slice(5, 7), 10);
-        } else if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}/.test(dateVal)) {
-          const parts = dateVal.split(/[\/\-]/);
-          m = parseInt(parts[1], 10);
-        } else {
-          const d = new Date(dateVal);
-          if (!isNaN(d.getTime())) m = d.getMonth() + 1;
-        }
-        if (m >= 1 && m <= 12) {
-          const pbfStr = (anyRec.pbf || anyRec.sourceFile || anyRec.entity || rec.invoiceNumber || anyRec.key || "MBI").toUpperCase();
-          const invNo = String(rec.invoiceNumber || anyRec.key || anyRec.no_faktur || anyRec.id || "").trim();
-          if (invNo) {
-            if (pbfStr.includes("MAI")) {
-              liveInvoicesByMonth[m].mai.add(invNo);
-            } else {
-              liveInvoicesByMonth[m].mbi.add(invNo);
-            }
+        const ym = extractRecordYearMonth(rec);
+        if (!ym || ym.year !== selectedYear) continue;
+        const m = ym.month;
+        // Gudang dari field entity / prefix kunci "MAI-" (bukan sourceFile/nomor faktur).
+        const invNo = getRecordInvoiceId(rec);
+        if (invNo) {
+          if (getRecordWarehouse(rec) === "MAI") {
+            liveInvoicesByMonth[m].mai.add(invNo);
+          } else {
+            liveInvoicesByMonth[m].mbi.add(invNo);
           }
         }
       }
     }
 
     // Bangun rekap per bulan
-    const currentMonthNum = new Date().getMonth() + 1;
+    const currentMonthNum = isCurrentYear ? currentMonthJakarta() : -1;
     let prevMaiRate: number | null = null;
     let prevMbiRate: number | null = null;
 
@@ -236,9 +198,7 @@ export default function MonthlyReportView({
       let maiApprove = 0;
 
       for (const r of maiCases) {
-        const conf = (r.confirm || "").toLowerCase();
-        const stat = (r.status || "").toLowerCase();
-        const isRej = conf.includes("reject") || conf.includes("tolak") || stat.includes("reject");
+        const isRej = isRejectedReturn(r);
         const reasonCat = classifyReasonCategory(r.reason);
 
         if (isRej) {
@@ -259,9 +219,7 @@ export default function MonthlyReportView({
       let mbiApprove = 0;
 
       for (const r of mbiCases) {
-        const conf = (r.confirm || "").toLowerCase();
-        const stat = (r.status || "").toLowerCase();
-        const isRej = conf.includes("reject") || conf.includes("tolak") || stat.includes("reject");
+        const isRej = isRejectedReturn(r);
         const reasonCat = classifyReasonCategory(r.reason);
 
         if (isRej) {
@@ -280,11 +238,13 @@ export default function MonthlyReportView({
       totDamageCases += maiDamage + mbiDamage;
       totRejectCases += maiReject + mbiReject;
 
-      // Invoice volume (Live or Known)
+      // Invoice volume (Live, atau tabel 2026 hanya untuk tahun 2026 bila bulan itu kosong).
+      // Tahun lain tanpa data faktur → 0 (error rate ditampilkan "-").
       const liveMaiInv = liveInvoicesByMonth[monthNum].mai.size;
       const liveMbiInv = liveInvoicesByMonth[monthNum].mbi.size;
-      const fallbackMai = KNOWN_INVOICE_VOLUMES[monthNum]?.mai || 5000;
-      const fallbackMbi = KNOWN_INVOICE_VOLUMES[monthNum]?.mbi || 7000;
+      const useKnown = selectedYear === KNOWN_INVOICE_VOLUMES_YEAR;
+      const fallbackMai = useKnown ? KNOWN_INVOICE_VOLUMES[monthNum]?.mai || 0 : 0;
+      const fallbackMbi = useKnown ? KNOWN_INVOICE_VOLUMES[monthNum]?.mbi || 0 : 0;
 
       const maiInv = liveMaiInv > 0 ? liveMaiInv : fallbackMai;
       const mbiInv = liveMbiInv > 0 ? liveMbiInv : fallbackMbi;
@@ -355,7 +315,14 @@ export default function MonthlyReportView({
         totRejectCases,
       },
     };
-  }, [returns, records, categoryFilter]);
+  }, [yearReturns, records, categoryFilter, selectedYear, isCurrentYear]);
+
+  // Keterangan sumber jumlah faktur per gudang (transparansi: bulan dari aplikasi vs dari sistem sebelumnya).
+  const invoiceSourceNotes = useMemo(() => {
+    const months = Array.from({ length: 12 }, (_, i) => `${selectedYear}-${i + 1}`);
+    const d = invoiceDenominatorForMonths(records, months);
+    return { mai: describeInvoiceSources(d.sources.mai), mbi: describeInvoiceSources(d.sources.mbi) };
+  }, [records, selectedYear]);
 
   // Data kasus untuk modal inspeksi aktif
   const inspectCases = useMemo(() => {
@@ -373,9 +340,7 @@ export default function MonthlyReportView({
     return list.filter((r) => {
       // Filter kategori di modal
       const cat = classifyReasonCategory(r.reason);
-      const conf = (r.confirm || "").toLowerCase();
-      const stat = (r.status || "").toLowerCase();
-      const isRej = conf.includes("reject") || conf.includes("tolak") || stat.includes("reject");
+      const isRej = isRejectedReturn(r);
 
       if (modalFilterCat === "OPERATIONAL" && (cat !== "operational" || isRej)) return false;
       if (modalFilterCat === "ED" && (cat !== "ed" || isRej)) return false;
@@ -406,18 +371,29 @@ export default function MonthlyReportView({
   }, [inspectModal, monthCasesMap, modalFilterCat, modalSearch]);
 
   const currentMonthData = useMemo(() => {
-    const curMonthNum = new Date().getMonth() + 1;
-    return monthlyData.find((m) => m.month === curMonthNum) || monthlyData[10]; // November fallback
-  }, [monthlyData]);
+    if (isCurrentYear) {
+      const curMonthNum = currentMonthJakarta();
+      return monthlyData.find((m) => m.month === curMonthNum) || monthlyData[monthlyData.length - 1];
+    }
+    // Tahun lampau: sorot bulan terakhir yang memiliki kasus (atau Desember).
+    const withCases = monthlyData.filter((m) => m.mai_total_cases + m.mbi_total_cases > 0);
+    return withCases[withCases.length - 1] || monthlyData[monthlyData.length - 1];
+  }, [monthlyData, isCurrentYear]);
 
   // Perhitungan Data Grafik SVG Murni Operasional (Non-ED & Non-Damage)
   const chartData = useMemo(() => {
     const points = monthlyData.map((d) => {
-      const mbiVal = chartMetric === "count" ? d.mbi_operational : (d.mbi_inv > 0 ? (d.mbi_operational / d.mbi_inv) * 100 : 0);
-      const maiVal = chartMetric === "count" ? d.mai_operational : (d.mai_inv > 0 ? (d.mai_operational / d.mai_inv) * 100 : 0);
-      const totVal = chartMetric === "count"
-        ? (d.mbi_operational + d.mai_operational)
-        : ((d.mbi_inv + d.mai_inv > 0) ? ((d.mbi_operational + d.mai_operational) / (d.mbi_inv + d.mai_inv)) * 100 : 0);
+      const mbiRate = d.mbi_inv > 0 ? (d.mbi_operational / d.mbi_inv) * 100 : null;
+      const maiRate = d.mai_inv > 0 ? (d.mai_operational / d.mai_inv) * 100 : null;
+      // Rate gabungan hanya bila kedua penyebut tersedia.
+      const totRate = d.mbi_inv > 0 && d.mai_inv > 0
+        ? ((d.mbi_operational + d.mai_operational) / (d.mbi_inv + d.mai_inv)) * 100
+        : null;
+      const totOp = d.mbi_operational + d.mai_operational;
+
+      const mbiVal = chartMetric === "count" ? d.mbi_operational : mbiRate;
+      const maiVal = chartMetric === "count" ? d.mai_operational : maiRate;
+      const totVal = chartMetric === "count" ? totOp : totRate;
 
       const activeVal = chartPbf === "ALL" ? totVal : (chartPbf === "MBI" ? mbiVal : maiVal);
       return {
@@ -430,28 +406,78 @@ export default function MonthlyReportView({
         activeVal,
         mbiOp: d.mbi_operational,
         maiOp: d.mai_operational,
-        totOp: d.mbi_operational + d.mai_operational,
-        mbiRate: d.mbi_inv > 0 ? (d.mbi_operational / d.mbi_inv) * 100 : 0,
-        maiRate: d.mai_inv > 0 ? (d.mai_operational / d.mai_inv) * 100 : 0,
-        totRate: (d.mbi_inv + d.mai_inv > 0) ? ((d.mbi_operational + d.mai_operational) / (d.mbi_inv + d.mai_inv)) * 100 : 0,
+        totOp,
+        mbiRate,
+        maiRate,
+        totRate,
       };
     });
 
-    const activeMax = Math.max(...points.map((p) => p.activeVal), chartMetric === "count" ? 20 : 1);
-    const yMax = Math.ceil(activeMax * 1.15) || (chartMetric === "count" ? 200 : 3);
-
-    const activeMonths = points.filter((p) => p.month <= 11 && p.activeVal > 0);
+    // Tahun berjalan: bulan berjalan (belum lengkap) tidak ikut dibandingkan.
+    const lastCompleteMonth = isCurrentYear ? currentMonthJakarta() - 1 : 12;
+    const activeMonths = points.filter((p) => p.month <= lastCompleteMonth && (p.activeVal ?? 0) > 0);
     const lastM = activeMonths[activeMonths.length - 1];
     const prevM = activeMonths[activeMonths.length - 2];
     let trendPct = 0;
     let isBetter = true;
-    if (lastM && prevM && prevM.activeVal > 0) {
-      trendPct = ((lastM.activeVal - prevM.activeVal) / prevM.activeVal) * 100;
+    if (lastM && prevM && (prevM.activeVal ?? 0) > 0) {
+      trendPct = (((lastM.activeVal ?? 0) - (prevM.activeVal ?? 0)) / (prevM.activeVal ?? 1)) * 100;
       isBetter = trendPct <= 0;
     }
 
-    return { points, yMax, trendPct, isBetter, lastM, prevM };
-  }, [monthlyData, chartPbf, chartMetric]);
+    return { points, trendPct, isBetter, lastM, prevM };
+  }, [monthlyData, chartPbf, chartMetric, isCurrentYear]);
+
+  // Seri grafik tren (dipakai TrendChart: garis atau batang bertumpuk)
+  const trendSeries = useMemo<TrendSeries[]>(() => {
+    const pts = chartData.points;
+    const totalS = {
+      key: "total",
+      label: "Total MBI + MAI",
+      color: "#a78bfa",
+      dash: "8 5",
+      strokeWidth: 2,
+      labelPos: "above" as const,
+      stack: false,
+      values: pts.map((p) => p.totVal),
+    };
+    const mbiS = {
+      key: "mbi",
+      label: "MBI",
+      color: "#3b82f6",
+      labelPos: (chartPbf === "ALL" ? "below" : "above") as "above" | "below",
+      values: pts.map((p) => p.mbiVal),
+    };
+    const maiS = {
+      key: "mai",
+      label: "MAI",
+      color: "#ef4444",
+      dash: "2 3",
+      labelPos: "above" as const,
+      values: pts.map((p) => p.maiVal),
+    };
+    if (chartPbf === "MBI") return [mbiS];
+    if (chartPbf === "MAI") return [maiS];
+    // Mode Error Rate: tanpa garis total (penyebut gabungan tidak selalu tersedia).
+    return chartMetric === "count" ? [totalS, mbiS, maiS] : [mbiS, maiS];
+  }, [chartData, chartPbf, chartMetric]);
+
+  const formatTrendValue = (v: number) => (chartMetric === "rate" ? `${v.toFixed(2)}%` : String(Math.round(v)));
+
+  const describeTrendMonth = (idx: number) => {
+    const p = chartData.points[idx];
+    const name = MONTH_FULL[idx];
+    if (!p) return name;
+    const fmt = (v: number | null) => (v === null ? "-" : formatTrendValue(v));
+    if (chartMetric === "count") {
+      if (chartPbf === "MBI") return `${name}: MBI ${p.mbiOp} kasus`;
+      if (chartPbf === "MAI") return `${name}: MAI ${p.maiOp} kasus`;
+      return `${name}: total ${p.totOp}, MBI ${p.mbiOp}, MAI ${p.maiOp} kasus`;
+    }
+    if (chartPbf === "MBI") return `${name}: error rate MBI ${fmt(p.mbiRate)} (${p.mbiOp} kasus)`;
+    if (chartPbf === "MAI") return `${name}: error rate MAI ${fmt(p.maiRate)} (${p.maiOp} kasus)`;
+    return `${name}: error rate MBI ${fmt(p.mbiRate)}, MAI ${fmt(p.maiRate)} (${p.mbiOp} dan ${p.maiOp} kasus)`;
+  };
 
   return (
     <div className="space-y-6">
@@ -473,6 +499,8 @@ export default function MonthlyReportView({
             </p>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2">
+          <YearSelect value={selectedYear} years={availableYears} onChange={setSelectedYear} />
           {/* Quick PBF Switcher */}
           <div className="flex items-center gap-1 p-1 bg-zinc-100 dark:bg-slate-950 rounded-xl border border-zinc-200 dark:border-slate-800 text-xs font-bold">
             {[
@@ -493,6 +521,7 @@ export default function MonthlyReportView({
                 {p.label}
               </button>
             ))}
+          </div>
           </div>
         </div>
 
@@ -586,7 +615,7 @@ export default function MonthlyReportView({
               <span className="text-xl">🎯</span>
               <div>
                 <h3 className="text-sm font-black text-blue-950 dark:text-blue-100 uppercase tracking-wide">
-                  Sorotan Bulan Berjalan: {currentMonthData.name} 2026
+                  {isCurrentYear ? "Sorotan Bulan Berjalan" : "Sorotan Bulan Terakhir"}: {currentMonthData.name} {selectedYear}
                 </h3>
                 <p className="text-xs text-blue-700 dark:text-blue-300">
                   Perbandingan kendala operasional vs kendala produk (ED &amp; Damage)
@@ -622,7 +651,7 @@ export default function MonthlyReportView({
                 <span className="text-xs text-zinc-500 font-medium">kasus</span>
               </div>
               <div className="text-[10px] text-zinc-500 font-mono mt-0.5">
-                Rate: {((currentMonthData.mbi_operational / currentMonthData.mbi_inv) * 100).toFixed(2)}%
+                Rate: {currentMonthData.mbi_inv > 0 ? `${((currentMonthData.mbi_operational / currentMonthData.mbi_inv) * 100).toFixed(2)}%` : "-"}
               </div>
             </div>
 
@@ -661,7 +690,7 @@ export default function MonthlyReportView({
                 <span className="text-xs text-zinc-500 font-medium">kasus</span>
               </div>
               <div className="text-[10px] text-zinc-500 font-mono mt-0.5">
-                Rate: {((currentMonthData.mai_operational / currentMonthData.mai_inv) * 100).toFixed(2)}%
+                Rate: {currentMonthData.mai_inv > 0 ? `${((currentMonthData.mai_operational / currentMonthData.mai_inv) * 100).toFixed(2)}%` : "-"}
               </div>
             </div>
 
@@ -702,7 +731,7 @@ export default function MonthlyReportView({
               <span className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-pulse" />
               <h3 className="text-sm sm:text-base font-black text-zinc-900 dark:text-white flex items-center gap-1.5">
                 <TrendingDown className="w-4 h-4 text-emerald-500" />
-                <span>Tren Progres Shipment Error: Murni Operasional Gudang (Jan–Des)</span>
+                <span>Tren Progres Shipment Error: Murni Operasional Gudang (Jan–Des {selectedYear})</span>
               </h3>
             </div>
             <p className="text-xs text-zinc-500 dark:text-slate-400 mt-0.5">
@@ -729,6 +758,9 @@ export default function MonthlyReportView({
                 </button>
               ))}
             </div>
+
+            {/* Garis | Batang (disimpan di localStorage, hanya preferensi tampilan) */}
+            <ChartStyleToggle value={chartStyle} onChange={setChartStyle} />
 
             {/* Metric Switcher: Count vs Rate */}
             <div className="flex items-center p-0.5 rounded-xl bg-zinc-100 dark:bg-slate-950 border border-zinc-200 dark:border-slate-800 text-[11px] font-bold">
@@ -769,7 +801,7 @@ export default function MonthlyReportView({
               {chartData.isBetter ? "↓ PROGRES MEMBAIK:" : "↑ PERLU PERHATIAN:"}
             </span>
             <span>
-              Kesalahan murni operasional gudang {chartData.prevM?.fullName || "bulan lalu"} ({chartData.prevM ? Math.round(chartData.prevM.activeVal) : 0}) ke {chartData.lastM?.fullName || "bulan ini"} ({chartData.lastM ? Math.round(chartData.lastM.activeVal) : 0}) mengalami perubahan:
+              Kesalahan murni operasional gudang {chartData.prevM?.fullName || "bulan lalu"} ({chartData.prevM ? formatTrendValue(chartData.prevM.activeVal ?? 0) : 0}) ke {chartData.lastM?.fullName || "bulan ini"} ({chartData.lastM ? formatTrendValue(chartData.lastM.activeVal ?? 0) : 0}) mengalami perubahan:
             </span>
           </div>
           <span className="font-mono font-bold text-[11px] px-2 py-0.5 rounded-full bg-white/40 dark:bg-black/20">
@@ -777,125 +809,39 @@ export default function MonthlyReportView({
           </span>
         </div>
 
-        {/* SVG Interactive Line Chart */}
-        <div className="relative w-full h-56 pt-2 select-none">
-          <svg viewBox="0 0 600 180" className="w-full h-full overflow-visible">
-            <defs>
-              <linearGradient id="opGradMbi" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.4" />
-                <stop offset="100%" stopColor="#3b82f6" stopOpacity="0.0" />
-              </linearGradient>
-              <linearGradient id="opGradMai" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#ef4444" stopOpacity="0.4" />
-                <stop offset="100%" stopColor="#ef4444" stopOpacity="0.0" />
-              </linearGradient>
-              <linearGradient id="opGradAll" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#6366f1" stopOpacity="0.4" />
-                <stop offset="100%" stopColor="#6366f1" stopOpacity="0.0" />
-              </linearGradient>
-            </defs>
+        {(invoiceSourceNotes.mai || invoiceSourceNotes.mbi) && (
+          <div className="text-[11px] leading-snug text-slate-500 dark:text-slate-400 space-y-0.5">
+            <div className="font-semibold">Sumber jumlah faktur (pembagi error rate):</div>
+            {invoiceSourceNotes.mbi && <div>MBI: {invoiceSourceNotes.mbi}</div>}
+            {invoiceSourceNotes.mai && <div>MAI: {invoiceSourceNotes.mai}</div>}
+          </div>
+        )}
 
-            {/* Horizontal Grid lines */}
-            {[0.25, 0.5, 0.75, 1].map((ratio, gIdx) => {
-              const yPos = 145 - ratio * 125;
-              const yVal = Math.round(ratio * chartData.yMax * 10) / 10;
-              return (
-                <g key={gIdx}>
-                  <line
-                    x1="45"
-                    y1={yPos}
-                    x2="575"
-                    y2={yPos}
-                    stroke="currentColor"
-                    className="text-zinc-200 dark:text-slate-800"
-                    strokeDasharray="3 3"
-                    strokeWidth="1"
-                  />
-                  <text
-                    x="40"
-                    y={yPos + 3}
-                    textAnchor="end"
-                    fontSize="9"
-                    className="fill-zinc-400 dark:fill-slate-500 font-mono"
-                  >
-                    {chartMetric === "rate" ? `${yVal}%` : yVal}
-                  </text>
-                </g>
-              );
-            })}
-            <text x="40" y="148" textAnchor="end" fontSize="9" className="fill-zinc-400 dark:fill-slate-500 font-mono">
-              0
-            </text>
-
-            {/* Compute SVG Path */}
-            {(() => {
-              const pts = chartData.points;
-              const coords = pts.map((p, i) => {
-                const x = 45 + i * (530 / 11);
-                const y = 145 - (p.activeVal / (chartData.yMax || 1)) * 125;
-                return { x, y, p, i };
+        {/* Grafik tren (Garis / Batang) — angka tertulis di grafik, bulan bisa difokus dengan Tab */}
+        <div className="relative w-full pt-2">
+          <TrendChart
+            idPrefix="monthly-op-trend"
+            title={`Tren shipment error operasional gudang ${selectedYear}, Januari sampai Desember${
+              chartPbf === "ALL" ? (chartMetric === "count" ? ", total, MBI dan MAI" : ", MBI dan MAI") : `, ${chartPbf}`
+            }${chartMetric === "rate" ? " (error rate %)" : " (jumlah kasus)"}`}
+            series={trendSeries}
+            chartStyle={chartStyle}
+            barMode={chartMetric === "rate" ? "group" : "stack"}
+            formatValue={formatTrendValue}
+            describeMonth={describeTrendMonth}
+            hideTooltip
+            onMonthHover={setHoveredMonth}
+            onMonthClick={(idx) => {
+              const p = chartData.points[idx];
+              if (!p) return;
+              setInspectModal({
+                isOpen: true,
+                month: p.month,
+                pbf: chartPbf,
+                name: p.fullName,
               });
-
-              const lineD = coords.reduce((acc, c, i) => (i === 0 ? `M ${c.x},${c.y}` : `${acc} L ${c.x},${c.y}`), "");
-              const areaD = `${lineD} L ${coords[coords.length - 1].x},145 L ${coords[0].x},145 Z`;
-              const colorStroke = chartPbf === "MBI" ? "#3b82f6" : chartPbf === "MAI" ? "#ef4444" : "#6366f1";
-              const gradId = chartPbf === "MBI" ? "url(#opGradMbi)" : chartPbf === "MAI" ? "url(#opGradMai)" : "url(#opGradAll)";
-
-              return (
-                <>
-                  <path d={areaD} fill={gradId} className="transition-all duration-300" />
-                  <path
-                    d={lineD}
-                    fill="none"
-                    stroke={colorStroke}
-                    strokeWidth="2.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className="transition-all duration-300"
-                  />
-
-                  {/* Month Points & Click Target */}
-                  {coords.map((c) => {
-                    const isHovered = hoveredMonth === c.i;
-                    return (
-                      <g key={c.i} className="cursor-pointer" onClick={() => setInspectModal({
-                        isOpen: true,
-                        month: c.p.month,
-                        pbf: chartPbf,
-                        name: c.p.fullName,
-                      })}>
-                        <circle
-                          cx={c.x}
-                          cy={c.y}
-                          r={isHovered ? 6 : 4}
-                          fill={colorStroke}
-                          stroke="#ffffff"
-                          strokeWidth="2"
-                          className="transition-all duration-200"
-                          onMouseEnter={() => setHoveredMonth(c.i)}
-                          onMouseLeave={() => setHoveredMonth(null)}
-                        />
-                        {/* Month Label on X axis */}
-                        <text
-                          x={c.x}
-                          y="162"
-                          textAnchor="middle"
-                          fontSize="9"
-                          className={`font-mono transition-colors ${
-                            isHovered
-                              ? "fill-indigo-600 dark:fill-indigo-400 font-bold"
-                              : "fill-zinc-500 dark:fill-slate-400"
-                          }`}
-                        >
-                          {c.p.name}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </>
-              );
-            })()}
-          </svg>
+            }}
+          />
 
           {/* Floating Hover Tooltip */}
           {hoveredMonth !== null && chartData.points[hoveredMonth] && (
@@ -908,11 +854,11 @@ export default function MonthlyReportView({
                 </span>
                 <div className="text-[11px] text-slate-300 mt-0.5">
                   <span className={chartPbf === "MBI" ? "text-blue-400 font-bold" : ""}>
-                    MBI: <strong>{chartData.points[hoveredMonth].mbiOp} kasus</strong> ({chartData.points[hoveredMonth].mbiRate.toFixed(2)}%)
+                    MBI: <strong>{chartData.points[hoveredMonth].mbiOp} kasus</strong> ({formatRateOrDash(chartData.points[hoveredMonth].mbiRate)})
                   </span>
                   {" · "}
                   <span className={chartPbf === "MAI" ? "text-red-400 font-bold" : ""}>
-                    MAI: <strong>{chartData.points[hoveredMonth].maiOp} kasus</strong> ({chartData.points[hoveredMonth].maiRate.toFixed(2)}%)
+                    MAI: <strong>{chartData.points[hoveredMonth].maiOp} kasus</strong> ({formatRateOrDash(chartData.points[hoveredMonth].maiRate)})
                   </span>
                 </div>
               </div>
@@ -933,13 +879,13 @@ export default function MonthlyReportView({
                           ? chartData.points[hoveredMonth].maiOp
                           : chartData.points[hoveredMonth].totOp
                       } kasus`
-                    : `${(
+                    : formatRateOrDash(
                         chartPbf === "MBI"
                           ? chartData.points[hoveredMonth].mbiRate
                           : chartPbf === "MAI"
                           ? chartData.points[hoveredMonth].maiRate
                           : chartData.points[hoveredMonth].totRate
-                      ).toFixed(2)}%`}
+                      )}
                 </div>
               </div>
             </div>
@@ -948,20 +894,13 @@ export default function MonthlyReportView({
 
         {/* Legend Footer */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-200 dark:border-slate-800 text-xs">
-          <div className="flex items-center gap-4 text-[11px]">
-            <div className="flex items-center gap-1.5">
-              <span className="w-3 h-1 bg-indigo-500 rounded-full" />
-              <span className="font-bold text-zinc-800 dark:text-zinc-200">Semua PBF</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="w-3 h-1 bg-blue-500 rounded-full" />
-              <span className="text-zinc-600 dark:text-slate-400">MBI Saja</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="w-3 h-1 bg-rose-500 rounded-full" />
-              <span className="text-zinc-600 dark:text-slate-400">MAI Saja</span>
-            </div>
-          </div>
+          <ChartLegend
+            series={trendSeries.map((s) => ({
+              label: s.label,
+              color: s.color,
+              note: chartStyle === "line" ? (s.dash === "8 5" ? "putus-putus" : s.dash === "2 3" ? "titik-titik" : "garis penuh") : undefined,
+            }))}
+          />
           <div className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
             <CheckCircle2 className="w-3.5 h-3.5" />
             <span>100% Murni Evaluasi Performa Gudang (ED &amp; Damage Dieksklusi)</span>
@@ -1029,7 +968,7 @@ export default function MonthlyReportView({
                         {m.mai_target_count}
                       </div>
                       <span className="text-[11px] font-bold text-zinc-700 dark:text-slate-300 font-mono">
-                        {m.mai_rate}%
+                        {m.mai_inv > 0 ? `${m.mai_rate}%` : "-"}
                       </span>
                     </div>
 
@@ -1135,7 +1074,7 @@ export default function MonthlyReportView({
                         {m.mbi_target_count}
                       </div>
                       <span className="text-[11px] font-bold text-zinc-700 dark:text-slate-300 font-mono">
-                        {m.mbi_rate}%
+                        {m.mbi_inv > 0 ? `${m.mbi_rate}%` : "-"}
                       </span>
                     </div>
 
@@ -1343,7 +1282,7 @@ export default function MonthlyReportView({
 
                       {/* Error Rate */}
                       <td className="py-2.5 px-3 text-right font-bold text-zinc-900 dark:text-white font-mono">
-                        {row.rate.toFixed(2)}%
+                        {row.inv > 0 ? `${row.rate.toFixed(2)}%` : "-"}
                       </td>
 
                       {/* Visual Bar */}
@@ -1514,9 +1453,8 @@ export default function MonthlyReportView({
                   <tbody className="divide-y divide-zinc-200 dark:divide-slate-800/60 font-medium">
                     {inspectCases.map((r, idx) => {
                       const cat = classifyReasonCategory(r.reason);
-                      const conf = (r.confirm || "").toLowerCase();
                       const stat = (r.status || "").toLowerCase();
-                      const isRej = conf.includes("reject") || conf.includes("tolak") || stat.includes("reject");
+                      const isRej = isRejectedReturn(r);
 
                       let catBadge = (
                         <span className="px-2 py-0.5 rounded text-[10px] font-black bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800/60 inline-flex items-center gap-1">

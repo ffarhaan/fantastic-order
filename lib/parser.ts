@@ -1,15 +1,10 @@
 import * as XLSX from "xlsx";
 import { FakturRecord } from "./types";
-import masterApotek from "./masterApotek.json";
-import master2P from "./master2P.json";
-import masterApotekMAI from "./masterApotek_MAI.json";
-import master2P_MAI from "./master2P_MAI.json";
-import masterProduct from "./masterProduct.json";
-import masterApotekListMAI from "./masterApotekList_MAI.json";
-import masterApotekListMBI from "./masterApotekList.json";
-
-const apotekMap = masterApotek as Record<string, string>;
-const apotekMapMAI: Record<string, string> = { ...(masterApotekMAI as Record<string, string>) };
+// Data master (±3,4 MB) TIDAK lagi dibundel ke halaman login. Dimuat terpisah lewat ensureParserMastersLoaded()
+// (dimulai otomatis di latar belakang begitu modul ini dimuat). Logika pencocokan di bawah TIDAK berubah;
+// hanya sumber datanya yang dimuat belakangan.
+const apotekMap: Record<string, string> = {};
+const apotekMapMAI: Record<string, string> = {};
 
 const normalizeCache = new Map<string, string>();
 
@@ -27,38 +22,16 @@ export function normalize(s: string): string {
   return res;
 }
 
-const normMap: Record<string, string> = {};
-for (const [k, v] of Object.entries(apotekMap)) {
-  normMap[normalize(k)] = v;
-}
 
+const normMap: Record<string, string> = {};
 const normMapMAI: Record<string, string> = {};
 const dklkMapMAI: Record<string, "DK" | "LK"> = {};
 const normDklkMapMAI: Record<string, "DK" | "LK"> = {};
 
-// Enrich MAI apotek mapping & DK/LK lookups
-(masterApotekListMAI as Array<{ namaApotek: string; kategori?: string; dklk?: string }>).forEach((item) => {
-  const baseKat = item.kategori || "3P";
-  if (item.namaApotek) {
-    apotekMapMAI[item.namaApotek.toLowerCase().trim()] = baseKat;
-    normMapMAI[normalize(item.namaApotek)] = baseKat;
-    if (item.dklk === "DK" || item.dklk === "LK") {
-      dklkMapMAI[item.namaApotek.toLowerCase().trim()] = item.dklk;
-      normDklkMapMAI[normalize(item.namaApotek)] = item.dklk;
-    }
-  }
-});
 
 const dklkMapMBI: Record<string, "DK" | "LK"> = {};
 const normDklkMapMBI: Record<string, "DK" | "LK"> = {};
 
-// Enrich MBI apotek DK/LK lookups from masterApotekList.json
-(masterApotekListMBI as Array<{ namaApotek: string; dklk?: string }>).forEach((item) => {
-  if (item.namaApotek && (item.dklk === "DK" || item.dklk === "LK")) {
-    dklkMapMBI[item.namaApotek.toLowerCase().trim()] = item.dklk;
-    normDklkMapMBI[normalize(item.namaApotek)] = item.dklk;
-  }
-});
 
 const dklkCache = new Map<string, "DK" | "LK" | "-">();
 
@@ -128,60 +101,19 @@ export function getDkLk(customerName?: string, entity: "MBI" | "MAI" = "MBI"): "
   return result;
 }
 
-for (const [k, v] of Object.entries(masterApotekMAI as Record<string, string>)) {
-  const normKey = normalize(k);
-  if (!normMapMAI[normKey]) {
-    normMapMAI[normKey] = v;
-  }
-}
 
 // 2P lookup structures (MBI)
 const master2PCodeMap = new Set<string>();
 const master2PNameSet = new Set<string>();
 
-master2P.forEach((item) => {
-  if (item.codeNum) master2PCodeMap.add(item.codeNum);
-  if (item.namaApotekMBI) master2PNameSet.add(normalize(item.namaApotekMBI));
-  if (item.namaMerchant) master2PNameSet.add(normalize(item.namaMerchant));
-});
 
 // 2P lookup structures (MAI)
 const master2PNameSetMAI = new Set<string>();
-(master2P_MAI as Array<{ namaApotek?: string }>).forEach((item) => {
-  if (item.namaApotek) master2PNameSetMAI.add(normalize(item.namaApotek));
-});
 
 // Product Category lookup structures (FARMA / ALKES / CCP / PREKURSOR / OOT)
 const productCodeMap: Record<string, string> = {};
 const productNameMap: Record<string, string> = {};
 const productList: Array<{ norm: string; cat: string }> = [];
-
-(masterProduct as Array<{
-  kodeBarang?: string;
-  kodeOracle?: string | number;
-  kodeAccurate?: string | number;
-  namaBarang: string;
-  kategori: string;
-}>).forEach((p) => {
-  const cat = String(p.kategori || "").trim().toUpperCase();
-  const codes = [p.kodeBarang, p.kodeOracle, p.kodeAccurate].filter(Boolean);
-  codes.forEach((c) => {
-    const cleanCode = String(c).trim();
-    if (cleanCode) {
-      productCodeMap[cleanCode] = cat;
-      const numOnly = cleanCode.replace(/[^0-9]/g, "");
-      if (numOnly) productCodeMap[numOnly] = cat;
-    }
-  });
-
-  if (p.namaBarang) {
-    const norm = normalize(p.namaBarang);
-    productNameMap[norm] = cat;
-    if (norm.length >= 8) {
-      productList.push({ norm, cat });
-    }
-  }
-});
 
 const prekOotCache = new Map<string, "Prekursor" | "OOT" | null>();
 const baseProductCategoryCache = new Map<string, string>();
@@ -531,6 +463,129 @@ function detectDoubleInvoices(records: FakturRecord[]): void {
     }
   }
 }
+
+let parserMastersLoaded = false;
+let parserMastersPromise: Promise<void> | null = null;
+
+/** true bila data master sudah siap dipakai. */
+export function areParserMastersLoaded(): boolean {
+  return parserMastersLoaded;
+}
+
+/**
+ * Muat data master apotek/produk (sekali saja). Wajib di-await sebelum membaca file upload
+ * atau menghitung kategori untuk faktur yang belum punya kategori tersimpan.
+ */
+export function ensureParserMastersLoaded(): Promise<void> {
+  if (parserMastersLoaded) return Promise.resolve();
+  if (parserMastersPromise) return parserMastersPromise;
+  parserMastersPromise = Promise.all([
+    import("./masterApotek.json"),
+    import("./master2P.json"),
+    import("./masterApotek_MAI.json"),
+    import("./master2P_MAI.json"),
+    import("./masterProduct.json"),
+    import("./masterApotekList_MAI.json"),
+    import("./masterApotekList.json"),
+  ])
+    .then(([mApotek, m2P, mApotekMAI, m2P_MAI, mProduct, mListMAI, mListMBI]) => {
+      const masterApotek = ((mApotek as any).default ?? mApotek) as Record<string, string>;
+      const master2P = ((m2P as any).default ?? m2P) as Array<{ codeNum?: string; namaApotekMBI?: string; namaMerchant?: string }>;
+      const masterApotekMAI = ((mApotekMAI as any).default ?? mApotekMAI) as Record<string, string>;
+      const master2P_MAI = ((m2P_MAI as any).default ?? m2P_MAI) as Array<{ namaApotek?: string }>;
+      const masterProduct = ((mProduct as any).default ?? mProduct) as unknown[];
+      const masterApotekListMAI = ((mListMAI as any).default ?? mListMAI) as unknown[];
+      const masterApotekListMBI = ((mListMBI as any).default ?? mListMBI) as unknown[];
+
+      Object.assign(apotekMap, masterApotek);
+      Object.assign(apotekMapMAI, masterApotekMAI);
+      for (const [k, v] of Object.entries(apotekMap)) {
+        normMap[normalize(k)] = v;
+      }
+
+      // Enrich MAI apotek mapping & DK/LK lookups
+      (masterApotekListMAI as Array<{ namaApotek: string; kategori?: string; dklk?: string }>).forEach((item) => {
+        const baseKat = item.kategori || "3P";
+        if (item.namaApotek) {
+          apotekMapMAI[item.namaApotek.toLowerCase().trim()] = baseKat;
+          normMapMAI[normalize(item.namaApotek)] = baseKat;
+          if (item.dklk === "DK" || item.dklk === "LK") {
+            dklkMapMAI[item.namaApotek.toLowerCase().trim()] = item.dklk;
+            normDklkMapMAI[normalize(item.namaApotek)] = item.dklk;
+          }
+        }
+      });
+
+      // Enrich MBI apotek DK/LK lookups from masterApotekList.json
+      (masterApotekListMBI as Array<{ namaApotek: string; dklk?: string }>).forEach((item) => {
+        if (item.namaApotek && (item.dklk === "DK" || item.dklk === "LK")) {
+          dklkMapMBI[item.namaApotek.toLowerCase().trim()] = item.dklk;
+          normDklkMapMBI[normalize(item.namaApotek)] = item.dklk;
+        }
+      });
+
+      for (const [k, v] of Object.entries(masterApotekMAI as Record<string, string>)) {
+        const normKey = normalize(k);
+        if (!normMapMAI[normKey]) {
+          normMapMAI[normKey] = v;
+        }
+      }
+
+      master2P.forEach((item) => {
+        if (item.codeNum) master2PCodeMap.add(item.codeNum);
+        if (item.namaApotekMBI) master2PNameSet.add(normalize(item.namaApotekMBI));
+        if (item.namaMerchant) master2PNameSet.add(normalize(item.namaMerchant));
+      });
+
+      (master2P_MAI as Array<{ namaApotek?: string }>).forEach((item) => {
+        if (item.namaApotek) master2PNameSetMAI.add(normalize(item.namaApotek));
+      });
+
+      (masterProduct as Array<{
+        kodeBarang?: string;
+        kodeOracle?: string | number;
+        kodeAccurate?: string | number;
+        namaBarang: string;
+        kategori: string;
+      }>).forEach((p) => {
+        const cat = String(p.kategori || "").trim().toUpperCase();
+        const codes = [p.kodeBarang, p.kodeOracle, p.kodeAccurate].filter(Boolean);
+        codes.forEach((c) => {
+          const cleanCode = String(c).trim();
+          if (cleanCode) {
+            productCodeMap[cleanCode] = cat;
+            const numOnly = cleanCode.replace(/[^0-9]/g, "");
+            if (numOnly) productCodeMap[numOnly] = cat;
+          }
+        });
+
+        if (p.namaBarang) {
+          const norm = normalize(p.namaBarang);
+          productNameMap[norm] = cat;
+          if (norm.length >= 8) {
+            productList.push({ norm, cat });
+          }
+        }
+      });
+
+
+      // Kosongkan cache hasil hitung yang mungkin dibuat sebelum master siap.
+      dklkCache.clear();
+      prekOotCache.clear();
+      baseProductCategoryCache.clear();
+      isOraCache.clear();
+      categorizeCache.clear();
+      parserMastersLoaded = true;
+    })
+    .catch((err) => {
+      parserMastersPromise = null;
+      throw err;
+    });
+  return parserMastersPromise;
+}
+
+// Tidak dimuat otomatis di halaman login: app/page.tsx memanggil ensureParserMastersLoaded() setelah user login,
+// dan parseExcelFile() selalu menunggunya sebelum membaca file.
 
 export function parseNumeric(val: unknown): number {
   if (typeof val === "number") return isNaN(val) ? 0 : val;
@@ -1251,6 +1306,8 @@ export async function parseExcelFile(
   file: File,
   productOverrides?: Record<string, string>
 ): Promise<FakturRecord[]> {
+  // Data master wajib siap sebelum membaca file (Full-Read & Zero-Assumption Mandate).
+  await ensureParserMastersLoaded();
   // Prevent browser crash / OOM on massive multi-month Oracle files (> 30 MB)
   if (file.size > 30 * 1024 * 1024) {
     throw new Error(

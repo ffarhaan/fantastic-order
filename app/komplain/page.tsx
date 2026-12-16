@@ -35,6 +35,7 @@ import { storage } from "@/lib/firebase";
 import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
 import { broadcastRealtimeSignal, broadcastNewComplaint } from "@/lib/firestoreService";
 import MaintenanceScreen from "@/components/MaintenanceScreen";
+import { todayJakarta } from "@/lib/returns/dates";
 
 const COMMON_REASONS = [
   "Fisik yang dikirim kurang",
@@ -617,7 +618,7 @@ ${photoStatus}
       customer_name: headerData.customer_name.trim(),
       invoice_no: headerData.invoice_no.trim(),
       so_no: headerData.so_no.trim(),
-      invoice_date: now.toISOString().split("T")[0],
+      invoice_date: todayJakarta(now),
       category: "", // Kosong: diisi oleh tim internal
       confirm: "",  // Kosong: diisi oleh tim internal
       action: "",   // Kosong: diisi oleh tim internal

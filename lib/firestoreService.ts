@@ -207,7 +207,8 @@ function registerPrintKeyVariants(
   atMap: Record<string, string>
 ) {
   if (!k) return;
-  // Anti-Ghost Guard: Block ghost collision keys in 20000-24999 range
+  // Anti-Ghost Guard (baca saja, tidak menghapus apa pun): abaikan entri hantu hasil penulisan massal sistem 01-10-2026.
+  // Entri ini bukan Done Print oleh user, jadi tidak boleh membuat faktur tampil tercetak (LOCKED_RULES Butir 2).
   if (pAt === "2026-10-01T15:42:48.544Z") {
     const num = parseInt(k.replace(/\D/g, ""), 10);
     if (num >= 20000 && num <= 24999) return;
@@ -437,11 +438,8 @@ export function subscribeToFakturs(
       if (isPrinted && key) {
         printedSet.add(key);
         if (candidatePAt && !pMap[key]) pMap[key] = candidatePAt;
-      } else if (key && isStale) {
-        printedSet.delete(key);
-        delete pMap[key];
-        delete pByMap[key];
       }
+      // Stempel lampau (isStale) hanya memengaruhi TAMPILAN (d.status_cetak=false di atas), tidak dihapus dari print state.
       // LOCKED_RULES.md Sec 1.D: Zero-Unprint Mandate! NEVER delete from printedSet or pMap in emitData!
 
       // Apply customer/invoice category override if available
@@ -786,6 +784,8 @@ export async function broadcastPrintSignal(
   senderId: string = ""
 ): Promise<void> {
   if (!keys || keys.length === 0) return;
+  // LOCKED_RULES.md Sec 1.B.2 (Anti-Unprint): sinyal unprint tidak pernah disiarkan.
+  if (!status) return;
   try {
     const signalRef = doc(db, APP_DATA_COLLECTION, "print_signal");
     await setDoc(signalRef, {
@@ -827,6 +827,8 @@ export function subscribeToPrintSignal(
       }
       if (signalTs > 0 && signalTs !== lastHandledTs && data && Array.isArray(data.keys) && data.keys.length > 0) {
         lastHandledTs = signalTs;
+        // LOCKED_RULES.md Sec 1.B.2 (Anti-Unprint): sinyal unprint dari perangkat mana pun diabaikan.
+        if (!data.status) return;
         onSignal({
           keys: data.keys as string[],
           status: Boolean(data.status),
@@ -1078,7 +1080,9 @@ export async function saveFaktursBatch(
       } else {
         item.status_cetak = false;
         item.printed_at = null;
-        if (isStale || newUnprintedSet.has(key)) {
+        // Butir 8 (validasi 3 dimensi): hanya transaksi BERBEDA yang memakai key sama (newUnprintedSet) yang melepas stempel lama.
+        // Stempel lampau (isStale) saja TIDAK PERNAH dihapus; cukup ditampilkan sebagai Belum Terprint.
+        if (newUnprintedSet.has(key)) {
           unifiedPrintedSet.delete(key);
           delete unifiedPrintedAtMap[key];
           delete unifiedPrintedByMap[key];
@@ -1310,17 +1314,6 @@ export async function updatePrintState(
         }
       }
 
-      if (partId === "part_20000_24999") {
-        for (const k of Array.from(keysSet)) {
-          if (atMap[k] === "2026-10-01T15:42:48.544Z") {
-            keysSet.delete(k);
-            delete atMap[k];
-            delete byMap[k];
-            removedAny = true;
-          }
-        }
-      }
-
       if (removedAny || keysSet.size !== prevLen) return true;
       for (const k of data.keys) {
         if (atMap[k] !== prevAtSnap[k] || byMap[k] !== prevBySnap[k]) return true;
@@ -1341,6 +1334,11 @@ export async function updateFakturPrintStatus(
   printedAt: string | null,
   printedBy?: string | null
 ): Promise<void> {
+  // LOCKED_RULES.md Sec 1.B.2 (Anti-Unprint): Done Print permanen. Perintah unprint diabaikan.
+  if (!status) {
+    console.warn(`[Anti-Unprint] Permintaan unprint untuk ${invoiceKey} ditolak.`);
+    return;
+  }
   const partId = getPrintPartitionId(invoiceKey);
 
   // Update in-memory chunks AND track which chunk documents in Firestore need updating
@@ -1365,14 +1363,8 @@ export async function updateFakturPrintStatus(
   }
 
   await runSerializedPartitionTransaction(partId, ({ keysSet, atMap, byMap }) => {
-    if (status) {
-      keysSet.add(invoiceKey);
-      mergePrintEntrySafely(invoiceKey, printedAt, printedBy, atMap, byMap);
-    } else {
-      keysSet.delete(invoiceKey);
-      delete atMap[invoiceKey];
-      delete byMap[invoiceKey];
-    }
+    keysSet.add(invoiceKey);
+    mergePrintEntrySafely(invoiceKey, printedAt, printedBy, atMap, byMap);
     return true;
   });
 }
@@ -1386,6 +1378,11 @@ export async function updateFaktursPrintStatusBatch(
   printedAt: string | null,
   printedBy?: string | null
 ): Promise<void> {
+  // LOCKED_RULES.md Sec 1.B.2 (Anti-Unprint): Done Print permanen. Perintah unprint massal diabaikan.
+  if (!status) {
+    console.warn(`[Anti-Unprint] Permintaan unprint massal (${keys.length} faktur) ditolak.`);
+    return;
+  }
   const allKeys = Array.from(new Set(keys)).filter(Boolean);
   const targetKeySet = new Set(allKeys);
 
@@ -1417,14 +1414,8 @@ export async function updateFaktursPrintStatusBatch(
   const partWrites = Object.entries(keysByPartition).map(([partId, targetKeys]) =>
     runSerializedPartitionTransaction(partId, ({ keysSet, atMap, byMap }) => {
       targetKeys.forEach((k) => {
-        if (status) {
-          keysSet.add(k);
-          mergePrintEntrySafely(k, printedAt, printedBy, atMap, byMap);
-        } else {
-          keysSet.delete(k);
-          delete atMap[k];
-          delete byMap[k];
-        }
+        keysSet.add(k);
+        mergePrintEntrySafely(k, printedAt, printedBy, atMap, byMap);
       });
       return true;
     })

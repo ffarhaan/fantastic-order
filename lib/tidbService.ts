@@ -885,7 +885,20 @@ export async function setLocalCachedParetoEntry(
   } catch {}
 }
 
+let itemsMapLoadPromise: Promise<Record<string, any[]> | null> | null = null;
+
 export async function getLocalCachedItemsMap(): Promise<Record<string, any[]> | null> {
+  // Sudah pernah dibaca di sesi ini: pakai salinan di memori (selalu sinkron dengan yang ditulis ke IndexedDB).
+  if (itemsCacheMem !== null) return Object.keys(itemsCacheMem).length > 0 ? itemsCacheMem : null;
+  // Sedang dibaca oleh pemanggil lain: tunggu hasil yang sama, jangan parse dua kali.
+  if (itemsMapLoadPromise) return itemsMapLoadPromise;
+  itemsMapLoadPromise = readLocalCachedItemsMapFromDisk().finally(() => {
+    itemsMapLoadPromise = null;
+  });
+  return itemsMapLoadPromise;
+}
+
+async function readLocalCachedItemsMapFromDisk(): Promise<Record<string, any[]> | null> {
   try {
     const db = await openCacheDB();
     return await new Promise((resolve) => {
@@ -903,16 +916,21 @@ export async function getLocalCachedItemsMap(): Promise<Record<string, any[]> | 
             for (let c = 0; c < chunkCount; c++) {
               reqs.push(cStore.get(`${ITEMS_CHUNK_PREFIX}${c}`));
             }
-            txChunks.oncomplete = () => {
+            txChunks.oncomplete = async () => {
               const merged: Record<string, any[]> = {};
-              for (const r of reqs) {
+              for (let i = 0; i < reqs.length; i++) {
+                const r = reqs[i];
                 if (typeof r.result === "string" && r.result.length > 2) {
                   try {
                     const obj = JSON.parse(r.result);
                     if (obj && typeof obj === "object") Object.assign(merged, obj);
                   } catch {}
                 }
+                // Beri jeda antar-bagian agar layar tetap responsif (tidak satu blok panjang).
+                if (i < reqs.length - 1) await new Promise((res) => setTimeout(res, 0));
               }
+              itemsCacheMem = merged;
+              itemsCacheLayoutOk = chunkCount === ITEMS_BUCKETS;
               resolve(Object.keys(merged).length > 0 ? merged : null);
             };
             txChunks.onerror = () => resolve(null);
@@ -953,35 +971,85 @@ let pendingCachedFaktursPayload: {
   printState?: CachedPrintState;
 } | null = null;
 
+// Cache rincian item faktur tercetak (IndexedDB chunk). DIGABUNG, tidak ditimpa:
+// faktur tercetak yang itemnya belum dimuat (items_pending) tetap memakai item yang sudah tersimpan,
+// sehingga aplikasi tidak perlu mengunduh ulang seluruh data setiap kali dibuka.
+// Item dibagi ke ITEMS_BUCKETS ember tetap (berdasarkan hash key) agar hanya ember yang berubah yang ditulis ulang.
+const ITEMS_BUCKETS = 16;
+let itemsCacheMem: Record<string, any[]> | null = null;
+let itemsCacheLayoutOk = false;
+
+function itemsBucketOf(key: string): number {
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;
+  return Math.abs(h) % ITEMS_BUCKETS;
+}
+
 async function flushCachedFaktursPayload(payload: {
   fakturs: FirestoreFakturDoc[];
   maxUpdated: number;
   printState?: CachedPrintState;
 }): Promise<void> {
   const { lite, itemsMap } = packCompactLitePayload(payload.fakturs);
-  const db = await openCacheDB();
-  const itemEntries = Object.entries(itemsMap);
-  const CHUNK_KEYS = 4500;
-  const chunks: string[] = [];
-  if (itemEntries.length > 0) {
-    for (let i = 0; i < itemEntries.length; i += CHUNK_KEYS) {
-      const obj: Record<string, any[]> = {};
-      const end = Math.min(i + CHUNK_KEYS, itemEntries.length);
-      for (let j = i; j < end; j++) {
-        obj[itemEntries[j][0]] = itemEntries[j][1];
+  if (itemsCacheMem === null) {
+    await getLocalCachedItemsMap();
+    if (itemsCacheMem === null) itemsCacheMem = {};
+  }
+  const mem = itemsCacheMem as Record<string, any[]>;
+  const dirty = new Set<number>();
+  const rewriteAll = !itemsCacheLayoutOk;
+
+  for (const k in itemsMap) {
+    if (mem[k] !== itemsMap[k]) {
+      mem[k] = itemsMap[k];
+      dirty.add(itemsBucketOf(k));
+    }
+  }
+  // Buang item faktur yang sudah tidak ada / sudah tidak tercetak, HANYA bila payload berisi daftar lengkap
+  // (daftar sebagian tidak boleh menghapus cache faktur lain).
+  if (payload.fakturs.length >= 1000) {
+    const printedKeys = new Set<string>();
+    for (const row of lite.rows) {
+      if (Number(row[9]) === 1) printedKeys.add(String(row[0] || ""));
+    }
+    for (const k in mem) {
+      if (!printedKeys.has(k)) {
+        delete mem[k];
+        dirty.add(itemsBucketOf(k));
       }
-      chunks.push(JSON.stringify(obj));
     }
   }
 
+  const bucketsToWrite: number[] = [];
+  for (let c = 0; c < ITEMS_BUCKETS; c++) {
+    if (rewriteAll || dirty.has(c)) bucketsToWrite.push(c);
+  }
+  const hasItems = Object.keys(mem).length > 0;
+  const serialized: Array<[number, string]> = [];
+  if (hasItems && bucketsToWrite.length > 0) {
+    const buckets: Array<Record<string, any[]>> = bucketsToWrite.map(() => ({}));
+    const idxOf = new Map<number, number>();
+    bucketsToWrite.forEach((c, i) => idxOf.set(c, i));
+    for (const k in mem) {
+      const i = idxOf.get(itemsBucketOf(k));
+      if (i !== undefined) buckets[i][k] = mem[k];
+    }
+    bucketsToWrite.forEach((c, i) => serialized.push([c, JSON.stringify(buckets[i])]));
+  }
+
+  const db = await openCacheDB();
   await new Promise<void>((resolve) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
     store.put(lite, KEY_LITE);
-    if (chunks.length > 0) {
-      store.put(chunks.length, ITEMS_META_KEY);
-      for (let c = 0; c < chunks.length; c++) {
-        store.put(chunks[c], `${ITEMS_CHUNK_PREFIX}${c}`);
+    if (hasItems) {
+      for (const [c, json] of serialized) {
+        store.put(json, `${ITEMS_CHUNK_PREFIX}${c}`);
+      }
+      if (rewriteAll) {
+        // Hapus sisa chunk dari tata letak lama (lebih dari ITEMS_BUCKETS) lalu tandai tata letak baru.
+        for (let c = ITEMS_BUCKETS; c < 64; c++) store.delete(`${ITEMS_CHUNK_PREFIX}${c}`);
+        store.put(ITEMS_BUCKETS, ITEMS_META_KEY);
       }
       store.delete(KEY_ITEMS);
     }
@@ -992,7 +1060,10 @@ async function flushCachedFaktursPayload(payload: {
     if (payload.printState && Array.isArray(payload.printState.printedKeys) && payload.printState.printedKeys.length > 0) {
       store.put(payload.printState, PRINT_STATE_KEY);
     }
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => {
+      if (hasItems && rewriteAll) itemsCacheLayoutOk = true;
+      resolve();
+    };
     tx.onerror = () => resolve();
   });
 }
@@ -1058,6 +1129,8 @@ export async function clearLocalCachedFakturs(): Promise<void> {
       cachedPrintTimer = null;
     }
     pendingCachedPrintState = null;
+    itemsCacheMem = null;
+    itemsCacheLayoutOk = false;
     const db = await openCacheDB();
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_NAME, "readwrite");

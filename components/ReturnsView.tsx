@@ -11,6 +11,8 @@ import {
   broadcastNewComplaint,
 } from "@/lib/firestoreService";
 import { parsePersonNames } from "@/lib/personnelUtils";
+import { todayJakarta, currentYearJakarta, currentMonthJakarta } from "@/lib/returns/dates";
+import { invoiceDenominatorForMonths, describeInvoiceSources } from "@/lib/returns/invoiceVolume";
 import { AppUser } from "@/components/LoginModal";
 import ReturnsAccordionEditor, { ReturnEditFormState, buildReturnEditFormState } from "./returns/ReturnsAccordionEditor";
 import {
@@ -926,7 +928,7 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
     batch_no: "",
     expiry_date: "",
     reason: "Fisik yang dikirim kurang",
-    report_date: new Date().toISOString().split("T")[0],
+    report_date: todayJakarta(),
     category: "",
     confirm: "",
     action: "",
@@ -1192,7 +1194,7 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
       alert(`Akses Gudang Ditolak: Akun Anda memiliki akses khusus Gudang ${userWarehouseAccess}. Anda tidak diizinkan mengubah status komplain milik Gudang ${targetItem.pbf || "lain"}.`);
       return;
     }
-    const resolvedDate = newStatus === "Resolved" ? new Date().toISOString().split("T")[0] : null;
+    const resolvedDate = newStatus === "Resolved" ? todayJakarta() : null;
     setReturns((prev) => {
       const next = prev.map((r) => (r.id === id ? { ...r, status: newStatus, resolved_date: resolvedDate || r.resolved_date } : r));
       cachedReturnsData = next;
@@ -1384,7 +1386,7 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
 
     const isResolved = activeForm.status === "Resolved";
     const resolvedDate = isResolved
-      ? activeForm.resolved_date || new Date().toISOString().split("T")[0]
+      ? activeForm.resolved_date || todayJakarta()
       : activeForm.resolved_date;
 
     const updatedItem = {
@@ -1592,7 +1594,7 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
   const handleDirectResolve = async (item: ShipmentReturnRecord) => {
     setConfirmResolveItem(null);
     if (selectedReturn?.id === item.id) setSelectedReturn(null);
-    const today = new Date().toISOString().split("T")[0];
+    const today = todayJakarta();
 
     const resolvedItem = {
       ...item,
@@ -1704,7 +1706,7 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
           batch_no: "",
           expiry_date: "",
           reason: "Fisik yang dikirim kurang",
-          report_date: new Date().toISOString().split("T")[0],
+          report_date: todayJakarta(),
           category: "",
           confirm: "",
           action: "",
@@ -1912,7 +1914,7 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Kasus_Personil");
     const safeTitle = (personnelDrillDown?.personName || "Semua").replace(/[^a-zA-Z0-9_-]/g, "_");
-    XLSX.writeFile(wb, `Bukti_Kasus_Personil_${safeTitle}_${new Date().toISOString().split("T")[0]}.xlsx`);
+    XLSX.writeFile(wb, `Bukti_Kasus_Personil_${safeTitle}_${todayJakarta()}.xlsx`);
   }, [personnelDrillDownRows, personnelDrillDown]);
 
   const totalPages = Math.ceil(total / limit);
@@ -1957,24 +1959,25 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
     />
   );
 
-  // Benchmark monthly invoices matching Apps Script
-  const monthBenchmarkInvoices: Record<string, { mai: number; mbi: number }> = {
-    ALL: { mai: 58304, mbi: 78056 },
-    "1": { mai: 5150, mbi: 5011 },
-    "2": { mai: 5475, mbi: 5461 },
-    "3": { mai: 5620, mbi: 4870 },
-    "4": { mai: 6320, mbi: 7151 },
-    "5": { mai: 6441, mbi: 8255 },
-    "6": { mai: 6566, mbi: 9195 },
-    "7": { mai: 6591, mbi: 10532 },
-    "8": { mai: 5832, mbi: 9680 },
-    "9": { mai: 6380, mbi: 8161 },
-    "10": { mai: 4101, mbi: 9917 },
-  };
-
-  const currentBenchmark = monthBenchmarkInvoices[monthFilter] || monthBenchmarkInvoices.ALL;
-  const maiInvoiceCount = currentBenchmark.mai;
-  const mbiInvoiceCount = currentBenchmark.mbi;
+  // Penyebut error rate = jumlah faktur PER BULAN (sama dengan tab Overview & Monthly):
+  // faktur asli di aplikasi bila bulan itu ada datanya, selain itu volume Oracle bulan itu (tabel 2026).
+  // "Semua Bulan" = Januari s/d bulan berjalan tahun ini (WIB); bulan tertentu = bulan itu saja.
+  const invoiceDenom = useMemo(() => {
+    const year = currentYearJakarta();
+    const lastMonth = currentMonthJakarta();
+    const mNum = Number(monthFilter);
+    const months: string[] = [];
+    if (monthFilter && monthFilter !== "ALL" && mNum >= 1 && mNum <= 12) {
+      months.push(`${year}-${mNum}`);
+    } else {
+      for (let m = 1; m <= lastMonth; m++) months.push(`${year}-${m}`);
+    }
+    return invoiceDenominatorForMonths(records, months);
+  }, [records, monthFilter]);
+  const maiInvoiceCount = invoiceDenom.mai;
+  const mbiInvoiceCount = invoiceDenom.mbi;
+  const maiInvoiceSourceNote = describeInvoiceSources(invoiceDenom.sources.mai);
+  const mbiInvoiceSourceNote = describeInvoiceSources(invoiceDenom.sources.mbi);
 
   const errorRateMai = maiInvoiceCount > 0 ? (((stats.maiApproved || stats.totalMai) / maiInvoiceCount) * 100).toFixed(2) : "0.00";
   const errorRateMbi = mbiInvoiceCount > 0 ? (((stats.mbiApproved || stats.totalMbi) / mbiInvoiceCount) * 100).toFixed(2) : "0.00";
@@ -2572,12 +2575,15 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
                   </div>
                   <div className="my-0.5">
                     <span className="text-base sm:text-lg font-black text-rose-600 dark:text-rose-400 font-mono">
-                      {errorRateMai}%
+                      {errorRateMai === "-" ? "-" : `${errorRateMai}%`}
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
                     Approve only
                   </div>
+                  {maiInvoiceSourceNote && (
+                    <div className="mt-0.5 text-[10px] leading-snug text-slate-500 dark:text-slate-400">{maiInvoiceSourceNote}</div>
+                  )}
                 </div>
 
                 {/* ERROR RATE MBI */}
@@ -2588,12 +2594,15 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
                   </div>
                   <div className="my-0.5">
                     <span className="text-base sm:text-lg font-black text-blue-600 dark:text-blue-400 font-mono">
-                      {errorRateMbi}%
+                      {errorRateMbi === "-" ? "-" : `${errorRateMbi}%`}
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
                     Approve only
                   </div>
+                  {mbiInvoiceSourceNote && (
+                    <div className="mt-0.5 text-[10px] leading-snug text-slate-500 dark:text-slate-400">{mbiInvoiceSourceNote}</div>
+                  )}
                 </div>
               </div>
             </div>
@@ -2779,19 +2788,19 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
               }}
               className="bg-transparent border-none text-xs font-bold text-zinc-800 dark:text-slate-200 dark:bg-slate-950 focus:outline-none cursor-pointer pr-1"
             >
-              <option value="ALL" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Semua Bulan (Jan - Des 2026)</option>
-              <option value="12" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Desember 2026</option>
-              <option value="11" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">November 2026</option>
-              <option value="10" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Oktober 2026</option>
-              <option value="9" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">September 2026</option>
-              <option value="8" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Agustus 2026</option>
-              <option value="7" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juli 2026</option>
-              <option value="6" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juni 2026</option>
-              <option value="5" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Mei 2026</option>
-              <option value="4" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">April 2026</option>
-              <option value="3" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Maret 2026</option>
-              <option value="2" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Februari 2026</option>
-              <option value="1" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Januari 2026</option>
+              <option value="ALL" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Semua Bulan (Jan - Des)</option>
+              <option value="12" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Desember</option>
+              <option value="11" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">November</option>
+              <option value="10" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Oktober</option>
+              <option value="9" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">September</option>
+              <option value="8" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Agustus</option>
+              <option value="7" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juli</option>
+              <option value="6" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juni</option>
+              <option value="5" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Mei</option>
+              <option value="4" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">April</option>
+              <option value="3" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Maret</option>
+              <option value="2" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Februari</option>
+              <option value="1" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Januari</option>
             </select>
           </div>
 
@@ -4400,19 +4409,19 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
                   }}
                   className="bg-transparent border-none text-xs font-bold text-zinc-900 dark:text-white dark:bg-slate-950 focus:outline-none cursor-pointer pr-1"
                 >
-                  <option value="ALL" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Semua Bulan (Jan - Des 2026)</option>
-                  <option value="12" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Desember 2026</option>
-                  <option value="11" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">November 2026</option>
-                  <option value="10" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Oktober 2026</option>
-                  <option value="9" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">September 2026</option>
-                  <option value="8" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Agustus 2026</option>
-                  <option value="7" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juli 2026</option>
-                  <option value="6" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juni 2026</option>
-                  <option value="5" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Mei 2026</option>
-                  <option value="4" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">April 2026</option>
-                  <option value="3" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Maret 2026</option>
-                  <option value="2" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Februari 2026</option>
-                  <option value="1" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Januari 2026</option>
+                  <option value="ALL" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Semua Bulan (Jan - Des)</option>
+                  <option value="12" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Desember</option>
+                  <option value="11" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">November</option>
+                  <option value="10" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Oktober</option>
+                  <option value="9" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">September</option>
+                  <option value="8" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Agustus</option>
+                  <option value="7" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juli</option>
+                  <option value="6" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Juni</option>
+                  <option value="5" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Mei</option>
+                  <option value="4" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">April</option>
+                  <option value="3" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Maret</option>
+                  <option value="2" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Februari</option>
+                  <option value="1" className="bg-white dark:bg-slate-900 text-zinc-900 dark:text-white">Januari</option>
                 </select>
               </div>
 
@@ -5672,7 +5681,7 @@ export default function ReturnsView({ onSelectCustomer, onSelectInvoice, records
                   <span>DATA GAK HILANG:</span>
                 </div>
                 <p className="pl-4 text-emerald-950 dark:text-emerald-200/90 text-[11px] leading-relaxed font-medium">
-                  Kalo data keliatan dikit, itu karena filter bulannya lagi <strong>"November 2026"</strong>. Tinggal ganti filternya ke <strong>"Semua Bulan"</strong> biar 1.800+ datanya muncul semua.
+                  Kalo data keliatan dikit, itu karena filter bulannya lagi <strong>"November"</strong>. Tinggal ganti filternya ke <strong>"Semua Bulan"</strong> biar 1.800+ datanya muncul semua.
                 </p>
               </div>
 

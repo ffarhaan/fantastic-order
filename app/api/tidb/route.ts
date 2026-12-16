@@ -1768,12 +1768,15 @@ export async function GET(req: Request) {
 
       const categoryParam = (searchParams.get("category") || "").trim().toLowerCase();
       if (categoryParam && categoryParam !== "all") {
+        // ED dicocokkan sebagai KATA UTUH (sama dengan lib/returns/classify.ts): "damaged" / "sedikit" tidak lagi terhitung ED.
+        const ED_SQL = "LOWER(REPLACE(reason, '_', ' ')) REGEXP '(^|[^a-z])(ed|expired?|expires|expiry|kadaluarsa|kadaluwarsa|kedaluwarsa)([^a-z]|$)'";
+        const DAMAGE_SQL = "(LOWER(reason) LIKE '%damage%' OR LOWER(reason) LIKE '%rusak%' OR LOWER(reason) LIKE '%bocor%' OR LOWER(reason) LIKE '%penyok%' OR LOWER(reason) LIKE '%pecah%' OR LOWER(reason) LIKE '%seal%' OR LOWER(reason) LIKE '%kontaminasi%')";
         if (categoryParam === "ed") {
-          filterCondition += " AND (LOWER(reason) LIKE '%ed%' OR LOWER(reason) LIKE '%kadaluarsa%' OR LOWER(reason) LIKE '%expire%')";
+          filterCondition += ` AND (${ED_SQL})`;
         } else if (categoryParam === "damage") {
-          filterCondition += " AND (LOWER(reason) LIKE '%damage%' OR LOWER(reason) LIKE '%rusak%' OR LOWER(reason) LIKE '%bocor%' OR LOWER(reason) LIKE '%penyok%' OR LOWER(reason) LIKE '%pecah%' OR LOWER(reason) LIKE '%seal%')";
+          filterCondition += ` AND ${DAMAGE_SQL}`;
         } else if (categoryParam === "operational") {
-          filterCondition += " AND (LOWER(reason) NOT LIKE '%ed%' AND LOWER(reason) NOT LIKE '%kadaluarsa%' AND LOWER(reason) NOT LIKE '%expire%') AND (LOWER(reason) NOT LIKE '%damage%' AND LOWER(reason) NOT LIKE '%rusak%' AND LOWER(reason) NOT LIKE '%bocor%' AND LOWER(reason) NOT LIKE '%penyok%' AND LOWER(reason) NOT LIKE '%pecah%' AND LOWER(reason) NOT LIKE '%seal%')";
+          filterCondition += ` AND NOT (${ED_SQL}) AND NOT ${DAMAGE_SQL}`;
         }
       }
 
@@ -4342,7 +4345,13 @@ export async function POST(req: Request) {
       if (keys.length === 0) {
         return Response.json({ success: true, updated: 0 });
       }
-      const isPrinted = body.isPrinted ? 1 : 0;
+      // LOCKED_RULES.md Sec 1.B.2 (Anti-Unprint): Done Print bersifat permanen. Permintaan unprint DITOLAK.
+      if (!body.isPrinted) {
+        return Response.json(
+          { success: false, error: "Faktur yang sudah Done Print tidak dapat di-unprint." },
+          { status: 403 }
+        );
+      }
       const printedAt = body.printedAt || null;
       const printedBy = body.printedBy || null;
 
@@ -4351,15 +4360,11 @@ export async function POST(req: Request) {
         const slice = keys.slice(i, i + CHUNK_SIZE);
         const inPlaceholders = slice.map(() => "?").join(", ");
         await conn.execute(
-          `UPDATE fakturs_archive SET status_cetak = ?, printed_at = ?, printed_by = ?, updated_at = NOW() WHERE invoice_key IN (${inPlaceholders});`,
-          [isPrinted, printedAt, printedBy, ...slice]
+          `UPDATE fakturs_archive SET status_cetak = 1, printed_at = ?, printed_by = ?, updated_at = NOW() WHERE invoice_key IN (${inPlaceholders});`,
+          [printedAt, printedBy, ...slice]
         );
       }
       invalidateFaktursMemoryCache();
-      // Hanya ubah snapshotVersion CDN jika ada unprint manual (Done Print bersifat kumulatif via Firestore + delta, jadi CDN tetap HIT!)
-      if (isPrinted === 0) {
-        await bumpSnapshotVersion(conn);
-      }
 
       return Response.json({ success: true, updated: keys.length });
     }

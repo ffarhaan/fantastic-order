@@ -16,7 +16,16 @@ import {
 } from "lucide-react";
 import { ShipmentReturnRecord, FakturRecord } from "@/lib/types";
 import { parseWeekFilterRange } from "./AnalisisView";
-import { classifyReasonCategory, ReturnReasonCategory } from "./MonthlyReportView";
+import {
+  classifyReasonCategory,
+  getRecordInvoiceId,
+  getRecordWarehouse,
+  getReturnPbf,
+  isRejectedReturn,
+  type ReturnReasonCategory,
+} from "@/lib/returns/classify";
+import { collectReturnYears, currentYearJakarta, todayJakarta } from "@/lib/returns/dates";
+import YearSelect from "./YearSelect";
 
 interface WeeklyReportViewProps {
   returns: ShipmentReturnRecord[];
@@ -32,7 +41,9 @@ const MILESTONES: Record<number, { text: string; color: string }> = {
   19: { text: "QC2 MBI Baru", color: "text-teal-600 dark:text-teal-400 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800" },
 };
 
-// Benchmark Invoices & Cases for 2026 (W1–W43) to match Apps Script
+// Benchmark Invoices & Cases for 2026 (W1–W43) to match Apps Script.
+// HANYA untuk tahun 2026 (WEEKLY_BENCHMARKS_YEAR) — tidak pernah dipakai untuk tahun lain.
+const WEEKLY_BENCHMARKS_YEAR = 2026;
 const WEEKLY_BENCHMARKS: Record<number, { maiInv: number; mbiInv: number; maiApprove: number; mbiApprove: number; totReject: number }> = {
   1: { maiInv: 298, mbiInv: 402, maiApprove: 1, mbiApprove: 8, totReject: 1 },
   2: { maiInv: 1115, mbiInv: 1439, maiApprove: 2, mbiApprove: 28, totReject: 6 },
@@ -79,25 +90,37 @@ const WEEKLY_BENCHMARKS: Record<number, { maiInv: number; mbiInv: number; maiApp
   43: { maiInv: 1026, mbiInv: 2479, maiApprove: 0, mbiApprove: 28, totReject: 1 },
 };
 
-// Calculate week number strictly from date
-function parseDateWeek(dateStr: string | null | undefined): number | null {
+// Hitung minggu ke-N (hari ke-N dalam tahun / 7, mulai 1 Januari) beserta tahunnya.
+// Tidak dibatasi 52: 30–31 Desember (atau 29–31 Des di tahun kabisat) masuk W53.
+function weekOfYear(year: number, monthIdx: number, day: number): number {
+  const dayOfYear = Math.round((Date.UTC(year, monthIdx, day) - Date.UTC(year, 0, 1)) / 86400000);
+  return Math.floor(dayOfYear / 7) + 1;
+}
+
+function parseDateWeek(dateStr: string | null | undefined): { year: number; week: number } | null {
   if (!dateStr || dateStr === "-" || dateStr === "#N/A") return null;
   try {
-    let d: Date | null = null;
-    if (/^\d{4}-\d{2}-\d{2}/.test(dateStr)) {
-      d = new Date(dateStr);
-    } else if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}/.test(dateStr)) {
-      const parts = dateStr.split(/[\/\-]/);
-      d = new Date(Number(parts[2]), Number(parts[1]) - 1, Number(parts[0]));
-    } else {
-      d = new Date(dateStr);
+    const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr);
+    if (iso) {
+      const y = Number(iso[1]);
+      return { year: y, week: weekOfYear(y, Number(iso[2]) - 1, Number(iso[3])) };
     }
-    if (d && !isNaN(d.getTime())) {
-      const soy = new Date(d.getFullYear(), 0, 1);
-      return Math.max(1, Math.min(52, Math.floor((d.getTime() - soy.getTime()) / 604800000) + 1));
+    const dmy = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/.exec(dateStr);
+    if (dmy) {
+      const y = Number(dmy[3]);
+      return { year: y, week: weekOfYear(y, Number(dmy[2]) - 1, Number(dmy[1])) };
+    }
+    const d = new Date(dateStr);
+    if (!isNaN(d.getTime())) {
+      return { year: d.getFullYear(), week: weekOfYear(d.getFullYear(), d.getMonth(), d.getDate()) };
     }
   } catch {}
   return null;
+}
+
+/** Jumlah minggu dalam tahun menurut skema di atas (53 bila 31 Des jatuh di minggu ke-53). */
+function weeksInYear(year: number): number {
+  return weekOfYear(year, 11, 31);
 }
 
 export default function WeeklyReportView({
@@ -109,6 +132,8 @@ export default function WeeklyReportView({
   const [selectedCategory, setSelectedCategory] = useState<"all" | ReturnReasonCategory>("operational");
   const [modalWeek, setModalWeek] = useState<number | null>(null);
   const [modalCategoryFilter, setModalCategoryFilter] = useState<"all" | ReturnReasonCategory | "reject">("all");
+  const [selectedYear, setSelectedYear] = useState<number>(() => currentYearJakarta());
+  const availableYears = useMemo(() => collectReturnYears(returns), [returns]);
 
   // Group returns and calculate stats per week
   const weeklyData = useMemo(() => {
@@ -126,36 +151,44 @@ export default function WeeklyReportView({
       }
     > = {};
 
-    const now = new Date();
-    const startOfYear = new Date(now.getFullYear(), 0, 1);
-    const currentWeekNumber = Math.max(1, Math.min(52, Math.floor((now.getTime() - startOfYear.getTime()) / 604800000) + 1));
-    let maxW = Math.max(43, currentWeekNumber);
+    const yearWeeks = weeksInYear(selectedYear);
+    const isCurYear = selectedYear === currentYearJakarta();
+    const useBenchmarks = selectedYear === WEEKLY_BENCHMARKS_YEAR;
+    const today = todayJakarta();
+    const currentWeekNumber = isCurYear
+      ? weekOfYear(selectedYear, Number(today.slice(5, 7)) - 1, Number(today.slice(8, 10)))
+      : 1;
+    let maxW = Math.max(useBenchmarks ? 43 : 1, currentWeekNumber);
+
+    // Minggu kasus: dari tanggal (report_date → invoice_date → created_at); tahun harus = tahun terpilih.
+    // Kolom "week" hanya dipakai bila tidak ada tanggal sama sekali (tahun tidak diketahui → dilewati).
+    const returnWeek = (r: ShipmentReturnRecord): number | null => {
+      const parsed = parseDateWeek(r.report_date) || parseDateWeek(r.invoice_date) || parseDateWeek(r.created_at);
+      if (!parsed || parsed.year !== selectedYear) return null;
+      return parsed.week;
+    };
 
     for (const r of returns) {
-      const dStr = r.report_date || r.invoice_date || r.created_at;
-      const wFromDate = parseDateWeek(dStr);
-      if (wFromDate && wFromDate > maxW && wFromDate <= 52) {
-        maxW = wFromDate;
-      } else if (r.week) {
-        const wNum = Number(String(r.week).replace(/\D/g, ""));
-        if (wNum > maxW && wNum <= 52) maxW = wNum;
-      }
+      const w = returnWeek(r);
+      if (w && w > maxW && w <= yearWeeks) maxW = w;
     }
 
-    // Tally actual unique invoices from database records
+    // Tally actual unique invoices from database records (tahun terpilih saja)
     const seenMaiInvoices = Array.from({ length: 55 }, () => new Set<string>());
     const seenMbiInvoices = Array.from({ length: 55 }, () => new Set<string>());
 
     for (const rec of records) {
       const anyRec = rec as any;
       const dateVal = rec.orderDate || rec.transactionDate || anyRec.order_date || anyRec.transaction_date;
-      const w = parseDateWeek(dateVal);
-      if (w && w >= 1 && w <= 52) {
+      const parsed = parseDateWeek(dateVal);
+      if (!parsed || parsed.year !== selectedYear) continue;
+      const w = parsed.week;
+      if (w >= 1 && w <= yearWeeks) {
         if (w > maxW) maxW = w;
-        const pbfStr = (anyRec.pbf || anyRec.sourceFile || anyRec.entity || rec.invoiceNumber || anyRec.key || "MBI").toUpperCase();
-        const invNo = String(rec.invoiceNumber || anyRec.key || anyRec.no_faktur || anyRec.id || "").trim();
+        // Gudang dari field entity / prefix kunci "MAI-".
+        const invNo = getRecordInvoiceId(rec);
         if (invNo) {
-          if (pbfStr.includes("MAI")) {
+          if (getRecordWarehouse(rec) === "MAI") {
             seenMaiInvoices[w].add(invNo);
           } else {
             seenMbiInvoices[w].add(invNo);
@@ -176,36 +209,27 @@ export default function WeeklyReportView({
     const seenMbiReject = Array.from({ length: 55 }, () => new Set<string>());
 
     for (let w = 1; w <= maxW; w++) {
-      const bench = WEEKLY_BENCHMARKS[w] || { maiInv: 0, mbiInv: 0, maiApprove: 0, mbiApprove: 0, totReject: 0 };
       map[w] = {
         week: w,
         maiApprove: 0,
         maiReject: 0,
         mbiApprove: 0,
         mbiReject: 0,
-        maiInv: bench.maiInv,
-        mbiInv: bench.mbiInv,
+        maiInv: 0,
+        mbiInv: 0,
         cases: [],
       };
     }
 
     // Tally returns strictly by calendar report_date
     for (const r of returns) {
-      let w: number | null = null;
-      const dStr = r.report_date || r.invoice_date || r.created_at;
-      if (dStr) {
-        w = parseDateWeek(dStr);
-      }
-      if (!w && r.week) {
-        w = Number(String(r.week).replace(/\D/g, "")) || null;
-      }
-      if (!w || w < 1 || w > 52) continue;
+      const w = returnWeek(r);
+      if (!w || w < 1 || w > yearWeeks) continue;
 
       if (map[w]) {
         map[w].cases.push(r);
-        const pbf = (r.pbf || "MBI").toUpperCase();
-        const conf = (r.confirm || "").toLowerCase();
-        const isReject = conf.includes("reject") || conf.includes("tolak") || (r.status || "").toLowerCase().includes("reject");
+        const pbf = getReturnPbf(r);
+        const isReject = isRejectedReturn(r);
         const invKey = (r.invoice_no || "").trim().toLowerCase() || `row_${r.id}`;
         const cat = classifyReasonCategory(r.reason);
 
@@ -235,7 +259,6 @@ export default function WeeklyReportView({
     const list = [];
     for (let w = 1; w <= maxW; w++) {
       const item = map[w];
-      const bench = WEEKLY_BENCHMARKS[w] || { maiInv: 0, mbiInv: 0, maiApprove: 0, mbiApprove: 0, totReject: 0 };
       const liveMaiOp = seenMaiOp[w].size;
       const liveMaiED = seenMaiED[w].size;
       const liveMaiDamage = seenMaiDamage[w].size;
@@ -250,8 +273,17 @@ export default function WeeklyReportView({
       const liveMaiInv = seenMaiInvoices[w].size;
       const liveMbiInv = seenMbiInvoices[w].size;
 
-      let maiApprove = liveMaiApprove > 0 ? liveMaiApprove : bench.maiApprove;
-      let mbiApprove = liveMbiApprove > 0 ? liveMbiApprove : bench.mbiApprove;
+      // Benchmark 2026 hanya dipakai bila minggu ini TIDAK punya data live sama sekali
+      // (tanpa kasus approve/reject DAN tanpa faktur). Bila ada data live, semua angka
+      // (pembilang & penyebut) diambil dari data live — tidak pernah dicampur dengan benchmark.
+      // Benchmark tidak punya rincian kategori, jadi hanya dipakai pada tampilan "Semua kategori".
+      const hasLiveData =
+        liveMaiApprove + liveMbiApprove + liveReject + liveMaiInv + liveMbiInv > 0;
+      const bench =
+        useBenchmarks && !hasLiveData && selectedCategory === "all" ? WEEKLY_BENCHMARKS[w] || null : null;
+
+      let maiApprove = bench ? bench.maiApprove : liveMaiApprove;
+      let mbiApprove = bench ? bench.mbiApprove : liveMbiApprove;
 
       if (selectedCategory === "operational") {
         maiApprove = liveMaiOp;
@@ -264,11 +296,10 @@ export default function WeeklyReportView({
         mbiApprove = liveMbiDamage;
       }
 
-      // If database has live invoices for this week, use live count; otherwise fallback to historical benchmark
-      const maiInv = liveMaiInv > 0 ? liveMaiInv : (bench.maiInv || 0);
-      const mbiInv = liveMbiInv > 0 ? liveMbiInv : (bench.mbiInv || 0);
+      const maiInv = bench ? bench.maiInv : liveMaiInv;
+      const mbiInv = bench ? bench.mbiInv : liveMbiInv;
 
-      const totReject = liveReject > 0 ? liveReject : bench.totReject;
+      const totReject = bench ? bench.totReject : liveReject;
       const maiPct = maiInv > 0 ? (maiApprove / maiInv) * 100 : 0;
       const mbiPct = mbiInv > 0 ? (mbiApprove / mbiInv) * 100 : 0;
       const milestone = MILESTONES[w] || null;
@@ -283,8 +314,9 @@ export default function WeeklyReportView({
         mbiOp: liveMbiOp,
         mbiED: liveMbiED,
         mbiDamage: liveMbiDamage,
-        maiTotalAll: liveMaiApprove > 0 ? liveMaiApprove : bench.maiApprove,
-        mbiTotalAll: liveMbiApprove > 0 ? liveMbiApprove : bench.mbiApprove,
+        maiTotalAll: bench ? bench.maiApprove : liveMaiApprove,
+        mbiTotalAll: bench ? bench.mbiApprove : liveMbiApprove,
+        fromBenchmark: !!bench,
         maiInv,
         mbiInv,
         maiPct: Number(maiPct.toFixed(2)),
@@ -295,7 +327,7 @@ export default function WeeklyReportView({
     }
 
     return list;
-  }, [returns, records, selectedCategory]);
+  }, [returns, records, selectedCategory, selectedYear]);
 
   const maxAvailableWeek = useMemo(() => {
     if (weeklyData.length === 0) return 45;
@@ -407,6 +439,7 @@ export default function WeeklyReportView({
       {/* Top Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 sm:p-4 rounded-2xl border border-zinc-200 dark:border-slate-800 shadow-xs">
         <div className="flex flex-wrap items-center gap-2.5">
+          <YearSelect value={selectedYear} years={availableYears} onChange={setSelectedYear} />
           <label className="text-xs font-bold text-zinc-600 dark:text-zinc-400 flex items-center gap-1.5">
             <Filter className="w-3.5 h-3.5 text-zinc-500" />
             Filter Minggu:
@@ -759,7 +792,7 @@ export default function WeeklyReportView({
                     {row.maiInv.toLocaleString("id-ID")}
                   </td>
                   <td className="py-2.5 px-3 font-mono text-red-600 dark:text-red-400 font-bold">
-                    {row.maiPct}%
+                    {row.maiInv > 0 ? `${row.maiPct}%` : "-"}
                   </td>
                   <td className="py-2.5 px-3 font-bold text-zinc-900 dark:text-zinc-100 font-mono">
                     {row.mbiApprove}
@@ -768,7 +801,7 @@ export default function WeeklyReportView({
                     {row.mbiInv.toLocaleString("id-ID")}
                   </td>
                   <td className="py-2.5 px-3 font-mono text-blue-600 dark:text-blue-400 font-bold">
-                    {row.mbiPct}%
+                    {row.mbiInv > 0 ? `${row.mbiPct}%` : "-"}
                   </td>
                   <td className="py-2.5 px-3 font-mono font-bold">
                     {row.totReject > 0 ? (

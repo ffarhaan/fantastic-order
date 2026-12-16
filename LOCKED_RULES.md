@@ -88,7 +88,7 @@ Dokumen ini adalah acuan baku dan permanen untuk seluruh pengembangan, pemelihar
    - Sebuah faktur baru tidak mungkin dicetak berhari-hari sebelum tanggal ordernya (`order_date`) dibuat.
    - Jika suatu faktur baru dicocokkan dengan stempel `printed_at` di database yang tanggalnya lampau (> 24 jam sebelum `order_date`), sistem secara otomatis mengabaikan stempel lampau tersebut (`isStalePrintTimestamp = true`).
    - Penentuan status cetak saat upload (`wasPrinted`) **WAJIB MENGEVALUASI `!isStale`**. Jika `isStale === true`, nilai `wasPrinted` mutlak bernilai `false` dan faktur baru wajib dipaksa berstatus murni `Belum Terprint`.
-   - Stempel cetak kedaluwarsa tersebut wajib otomatis dibersihkan dari memori dan partisi cetak kunci yang bersangkutan.
+   - Stempel cetak kedaluwarsa tersebut hanya diabaikan saat menampilkan status (faktur tampil di Belum Terprint). Sistem DILARANG menghapus stempel tersebut dari partisi cetak `print_state_partitions` atau TiDB; satu-satunya pelepasan stempel yang sah adalah transaksi berbeda pada key yang sama sesuai validasi 3 dimensi (Butir 8 AGENTS.md). (Diperbarui 15-12-2026 atas persetujuan user.)
    - Menjamin 100% tidak ada lagi tabrakan nomor faktur antar siklus waktu yang menyebabkan faktur baru otomatis tercentang.
 6. **Mandat Nomor SO Baru (Brand-New SO Guard - LOCKED TOTAL)**:
    - Setiap baris faktur dengan Nomor Sales Order (`no_sales_order` / `Order Number`) yang baru pertama kali muncul dan belum pernah tercatat dicetak di database **WAJIB 100% berstatus Belum Dicetak (`status_cetak: false`, `printed_at: null`)**.
@@ -142,7 +142,7 @@ Dokumen ini adalah acuan baku dan permanen untuk seluruh pengembangan, pemelihar
 1. **Faktur yang Sudah Selesai Dicetak DILARANG KERAS Muncul Kembali di Daftar Belum Terprint**:
    - Sekali suatu faktur ditandai `Done Print` (`✓`), status tersebut bersifat permanen di database `print_state_partitions` dan memori lokal.
    - Mengupload ulang file export yang sama, file kumulatif, file sebagian, ataupun file format lain **TIDAK BOLEH mereset atau mengembalikan faktur yang sudah dicetak ke status Belum Terprint**.
-   - Faktur hanya bisa kembali ke status Belum Terprint jika user secara manual dan eksplisit mengklik tombol **"Unprint / Batalkan Print"** pada faktur tersebut.
+   - Tidak ada tombol, API, maupun sinyal untuk membatalkan Done Print. Permintaan unprint dari UI, API `update_print` (`isPrinted: false`), `updateFakturPrintStatus`/`updateFaktursPrintStatusBatch` (`status: false`), dan sinyal `print_signal` (`status: false`) WAJIB ditolak/diabaikan. (Diperbarui 15-12-2026 atas persetujuan user.)
 2. **Pencegahan Stale Closure via Mutable Reference (`useRef` + `getLivePrintState`)**:
    - Handler upload (`handleUpload`) DILARANG KERAS hanya membaca state closure React yang rentan kosong/usang. Wajib selalu membaca referensi mutabel real-time `printedInvoicesRef.current`, `printedAtMapRef.current`, dan fungsi cache memori `getLivePrintState()`.
    - Setiap perubahan status cetak (baik per baris via spasi/tombol, *Batch Done Print*, maupun sinkronisasi Firestore) WAJIB memperbarui `printedInvoicesRef.current` detik itu juga secara sinkron.
@@ -179,8 +179,8 @@ Dokumen ini adalah acuan baku dan permanen untuk seluruh pengembangan, pemelihar
      `allPrinted: printedInvoices.has(g.key)`
    - DILARANG KERAS melakukan fallback atau cross-matching ke nomor invoice polos (`g.invoiceNumber`) pada faktur ORA. Faktur ORA `20078-1P` dan faktur DOO `20078` adalah dua entitas terpisah yang 100% mandiri dan dilarang diubah barengan.
 2. **Persistensi Dua Arah ke Dokumen Chunk Firestore (Bidirectional Chunk Persistence - LOCKED)**:
-   - Setiap kali status cetak diubah (baik cetak maupun unprint), sistem WAJIB memperbarui dokumen fisik chunk `faktur_chunks/chunk_{idx}` di Firestore secara langsung selain dokumen partisi `print_state_partitions`.
-   - Menjamin status unprint tersimpan permanen dan tidak akan pernah mental kembali ke status sudah dicetak saat halaman direfresh.
+   - Setiap kali faktur ditandai Done Print, sistem WAJIB memperbarui dokumen fisik chunk `faktur_chunks/chunk_{idx}` di Firestore secara langsung selain dokumen partisi `print_state_partitions`.
+   - Menjamin status Done Print tersimpan permanen dan tidak akan pernah mental kembali ke status Belum Terprint saat halaman direfresh.
 3. **Penghitungan Notifikasi Banner Upload Akurat (Brand New Counter - LOCKED)**:
    - Angka `Faktur Baru Masuk` pada banner notifikasi upload WAJIB secara ketat hanya menghitung faktur yang benar-benar baru masuk dari file yang sedang diunggah (`brandNewUnprintedKeysSet`), bukan menghitung seluruh akumulasi antrean lama di database.
 4. **Auto-Rescue Status Cetak Dokumen**:
