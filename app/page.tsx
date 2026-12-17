@@ -2393,10 +2393,16 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           );
           const effectiveDeltaStatus = isLocallyPrinted ? true : Boolean(d.status_cetak);
           const effectivePrevStatus = isLocallyPrinted ? true : Boolean(prev?.status_cetak);
+          // Perubahan kategori produk (FARMA/PREKURSOR/OOT/CCP/PKRT/ALKES) juga perubahan bermakna;
+          // dibandingkan hanya bila keduanya terisi agar tidak memicu merge tanpa perlu.
+          const prevKatProduk = String((prev as any)?.kategori_produk || (prev?.extra as any)?.kategori_produk || "").trim().toUpperCase();
+          const deltaKatProduk = String((d as any).kategori_produk || (d.extra as any)?.kategori_produk || "").trim().toUpperCase();
+          const isKatProdukChanged = Boolean(prevKatProduk && deltaKatProduk && prevKatProduk !== deltaKatProduk);
 
           if (
             !prev ||
             effectivePrevStatus !== effectiveDeltaStatus ||
+            isKatProdukChanged ||
             prev.kategori !== d.kategori ||
             prev.no_sales_order !== d.no_sales_order ||
             prev.customer_name !== d.customer_name ||
