@@ -14,7 +14,7 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase";
 import { FirestoreFakturDoc, PrintState, InvoiceProgression, UploadNotification, ActiveUserPresence, PrintSignalPayload } from "./types";
-import { normalize, isOraCustomer } from "./parser";
+import { normalize, isOraCustomer, calculateDominantCategory } from "./parser";
 
 export type { FirestoreFakturDoc, PrintState, InvoiceProgression, UploadNotification, ActiveUserPresence, PrintSignalPayload };
 
@@ -670,6 +670,11 @@ function parseInvoiceNumberForSort(key: string): number {
 function pruneDocForBroadcast(doc: FirestoreFakturDoc): FirestoreFakturDoc {
   const isMai = Boolean(doc.entity === "MAI" || doc.id?.startsWith("MAI-") || doc.no_faktur?.startsWith("MAI-"));
   const entityVal: "MAI" | "MBI" = isMai ? "MAI" : "MBI";
+  // Kategori faktur wajib ikut dikirim (rumus sama dengan simpan TiDB di tidbService), agar laptop penerima
+  // tidak mengisi sendiri "FARMA" untuk faktur PREKURSOR/OOT/CCP/PKRT.
+  const katProduk = String(
+    (doc.extra?.kategori_produk as string) || (doc as any).kategori_produk || calculateDominantCategory(doc.extra?.items || []) || ""
+  ).trim();
 
   return {
     id: doc.id,
@@ -681,6 +686,7 @@ function pruneDocForBroadcast(doc: FirestoreFakturDoc): FirestoreFakturDoc {
     jenis_transaksi: doc.jenis_transaksi || doc.extra?.jenis_transaksi || "DOO",
     kategori: doc.kategori || doc.extra?.kategori || "3P",
     entity: entityVal,
+    ...(katProduk ? { kategori_produk: katProduk } : {}),
     status_cetak: Boolean(doc.status_cetak),
     printed_at: doc.printed_at || null,
     printed_by: doc.printed_by || null,
@@ -690,6 +696,7 @@ function pruneDocForBroadcast(doc: FirestoreFakturDoc): FirestoreFakturDoc {
       transaction_date: doc.extra?.transaction_date || doc.transaction_date || doc.order_date || "-",
       kategori: doc.extra?.kategori || doc.kategori || "3P",
       entity: entityVal,
+      ...(katProduk ? { kategori_produk: katProduk } : {}),
       total_harga: Number(doc.extra?.total_harga || 0),
       items: (doc.extra?.items || []).map((it) => ({
         item_code: it.item_code || "",

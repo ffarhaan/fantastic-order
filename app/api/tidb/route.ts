@@ -1577,14 +1577,25 @@ export async function GET(req: Request) {
         lastKey = batch[batch.length - 1].invoice_key;
         if (batch.length < 5000) break;
       }
+      // Versi data (`v` = totalCount-maxUpdated dari action=check): selama data belum berubah,
+      // seluruh laptop berbagi 1 salinan dari CDN Vercel (0 RU TiDB, 0 Fast Origin Transfer).
+      // Data berubah => versi berganti => daftar baru otomatis diambil. Tanpa `v` tetap selalu segar.
+      const keysVersion = String(searchParams.get("v") || "");
+      const isVersionedKeys = /^\d+-\d+$/.test(keysVersion);
       return compressedJsonResponse(
         req,
         { success: true, count: allKeys.length, keys: allKeys },
-        {
-          "Cache-Control": "private, no-cache, no-store, must-revalidate",
-          "CDN-Cache-Control": "private, no-cache",
-          "Vercel-CDN-Cache-Control": "private, no-cache",
-        }
+        isVersionedKeys
+          ? {
+              "Cache-Control": "public, max-age=0, s-maxage=3600",
+              "CDN-Cache-Control": "public, s-maxage=3600",
+              "Vercel-CDN-Cache-Control": "public, s-maxage=3600",
+            }
+          : {
+              "Cache-Control": "private, no-cache, no-store, must-revalidate",
+              "CDN-Cache-Control": "private, no-cache",
+              "Vercel-CDN-Cache-Control": "private, no-cache",
+            }
       );
     }
 
@@ -1713,7 +1724,7 @@ export async function GET(req: Request) {
               order_date, transaction_date, jenis_transaksi, kategori,
               kategori_produk, status_cetak, printed_at, printed_by,
               total_harga, items_json, UNIX_TIMESTAMP(updated_at) as row_updated
-            FROM fakturs_archive 
+            FROM fakturs_archive USE INDEX (idx_updated_at)
             WHERE invoice_key NOT LIKE 'TEST-%' AND updated_at > FROM_UNIXTIME(?)
             ORDER BY invoice_key ASC LIMIT ?;`
         : cursor

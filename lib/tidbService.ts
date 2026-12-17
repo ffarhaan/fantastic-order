@@ -157,10 +157,19 @@ export async function searchFaktursInTiDB(
   }
 }
 
+// Daftar nomor faktur bertanda versi data (totalCount-maxUpdated dari check terakhir, maks 30 detik).
+// Versi sama => dilayani cache Vercel (hemat RU TiDB & Fast Origin). Tanpa check segar => selalu ambil segar.
+function buildKeysUrl(): string {
+  if (lastCheckResult && Date.now() - lastCheckTime < 30000 && lastCheckResult.totalCount > 0 && lastCheckResult.maxUpdated > 0) {
+    return `/api/tidb?action=keys&v=${lastCheckResult.totalCount}-${lastCheckResult.maxUpdated}`;
+  }
+  return `/api/tidb?action=keys&_t=${Date.now()}`;
+}
+
 export async function syncMissingFaktursToTiDB(localFakturs: FirestoreFakturDoc[]): Promise<number> {
   if (!localFakturs || localFakturs.length === 0) return 0;
   try {
-    const res = await fetch(`/api/tidb?action=keys&_t=${Date.now()}`);
+    const res = await fetch(buildKeysUrl());
     if (!res.ok) return 0;
     const data = await res.json();
     if (!data.success || !Array.isArray(data.keys)) return 0;
@@ -187,7 +196,7 @@ export async function reconcileMissingFromTiDB(
   localFakturs: FirestoreFakturDoc[]
 ): Promise<FirestoreFakturDoc[] | null> {
   try {
-    const res = await fetch(`/api/tidb?action=keys&_t=${Date.now()}`);
+    const res = await fetch(buildKeysUrl());
     if (!res.ok) return null;
     const data = await res.json();
     if (!data.success || !Array.isArray(data.keys)) return null;

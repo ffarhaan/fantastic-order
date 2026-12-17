@@ -2267,6 +2267,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
 
       const finalItemsPending = resolvedItems.length > 0 ? false : Boolean((prev as any).items_pending && (d as any).items_pending);
 
+      // Kategori produk faktur mengikuti data yang masuk (TiDB / kabar upload) bila ada — sama dengan
+      // aturan upsert server (kategori_produk = VALUES). Ubahan manual user tersimpan terpisah
+      // (categoryOverrides / productOverrides) sehingga tidak tersentuh di sini.
+      const incomingKatProduk = String((d as any).kategori_produk || (d.extra as any)?.kategori_produk || "").trim();
+      const katProdukPatch: Record<string, string> = isSameTransaction && incomingKatProduk ? { kategori_produk: incomingKatProduk } : {};
+
       map.set(d.id, {
         ...d,
         ...prev,
@@ -2278,9 +2284,11 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         status_cetak: finalStatusCetak,
         printed_at: finalStatusCetak ? candidatePAt : null,
         printed_by: finalStatusCetak ? candidatePBy : null,
+        ...katProdukPatch,
         extra: {
           ...d.extra,
           ...prev.extra,
+          ...katProdukPatch,
           items_pending: finalItemsPending,
           nama_pelanggan: keepPrevCust ? (prev.extra?.nama_pelanggan || prev.customer_name) : (prev.extra?.nama_pelanggan || d.extra?.nama_pelanggan),
           items: resolvedItems,
