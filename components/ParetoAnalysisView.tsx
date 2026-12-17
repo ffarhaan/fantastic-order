@@ -84,6 +84,7 @@ export default function ParetoAnalysisView({
     PREKURSOR: "bg-purple-500 text-purple-100",
     OOT: "bg-amber-500 text-amber-100",
     CCP: "bg-cyan-500 text-cyan-100",
+    PKRT: "bg-pink-500 text-pink-100",
     NARKOTIKA: "bg-rose-500 text-rose-100",
     PSIKOTROPIKA: "bg-indigo-500 text-indigo-100",
   };

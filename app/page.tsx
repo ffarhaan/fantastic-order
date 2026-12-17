@@ -62,6 +62,7 @@ import { recordActivityLog } from "@/lib/activityLogger";
 import MaintenanceScreen from "@/components/MaintenanceScreen";
 
 const MasterApotekModal = dynamic(() => import("@/components/MasterApotekModal"), { ssr: false });
+import { initMasterProductService, subscribeMasterProductStatus } from "@/lib/masterProductService";
 const MasterProductModal = dynamic(() => import("@/components/MasterProductModal"), { ssr: false });
 const ReportQcView = dynamic(() => import("@/components/ReportQcView"), { ssr: false });
 const AccountApprovalModal = dynamic(() => import("@/components/AccountApprovalModal"), { ssr: false });
@@ -118,7 +119,7 @@ type Filter = "belum" | "sudah" | "all" | "double" | "retur" | "report_qc";
 type KatFilter = "all" | "1P" | "2P" | "3P";
 type DkLkFilter = "all" | "DK" | "LK";
 type JenisFilter = "all" | "ORA" | "DOO";
-type KlasFilter = "all" | "prekursor" | "oot" | "ccp" | "alkes" | "farma";
+type KlasFilter = "all" | "prekursor" | "oot" | "ccp" | "pkrt" | "alkes" | "farma";
 
 const ROWS_PER_PAGE = 50;
 
@@ -432,6 +433,7 @@ function dbRowsToFakturRecords(
     let hasPrekursor = false;
     let hasOOT = false;
     let hasCCP = false;
+    let hasPKRT = false;
     let hasAlkes = false;
     let hasFarma = false;
     let itemSearchParts = "";
@@ -454,6 +456,7 @@ function dbRowsToFakturRecords(
         if (kat === "PREKURSOR") hasPrekursor = true;
         else if (kat === "OOT") hasOOT = true;
         else if (kat === "CCP") hasCCP = true;
+        else if (kat === "PKRT") hasPKRT = true;
         else if (kat === "ALKES") hasAlkes = true;
         else hasFarma = true;
 
@@ -495,6 +498,7 @@ function dbRowsToFakturRecords(
       if (k === "PREKURSOR") hasPrekursor = true;
       else if (k === "OOT") hasOOT = true;
       else if (k === "CCP") hasCCP = true;
+      else if (k === "PKRT") hasPKRT = true;
       else if (k === "ALKES") hasAlkes = true;
       else hasFarma = true;
 
@@ -551,6 +555,7 @@ function dbRowsToFakturRecords(
     (primaryRec as any)._hasPrekursor = hasPrekursor;
     (primaryRec as any)._hasOOT = hasOOT;
     (primaryRec as any)._hasCCP = hasCCP;
+    (primaryRec as any)._hasPKRT = hasPKRT;
     (primaryRec as any)._hasAlkes = hasAlkes;
     (primaryRec as any)._hasFarma = hasFarma;
     (primaryRec as any)._itemSearchParts = itemSearchParts;
@@ -695,6 +700,9 @@ function HomeContent() {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(null), 3500);
   }, []);
+
+  // Peringatan master produk (gagal memuat versi terbaru) wajib terlihat, bukan diam-diam (zero silent failures).
+  useEffect(() => subscribeMasterProductStatus((m) => { setToastMsg(m); setTimeout(() => setToastMsg(null), 8000); }), []);
   const [showApotekModal, setShowApotekModal] = useState(false);
   const [showProductModal, setShowProductModal] = useState(false);
   const [showChangelogModal, setShowChangelogModal] = useState(false);
@@ -2619,10 +2627,12 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         // Baca cache lokal sambil menunggu data master (kategori apotek, DK/LK, kategori produk) siap.
         const [cached] = await Promise.all([
           getLocalCachedFakturs(),
-          ensureParserMastersLoaded().catch((e) => {
-            console.warn("[parser] Gagal memuat data master:", e);
-            showToast("⚠️ Data master apotek/produk gagal dimuat. Muat ulang halaman bila kategori tampak salah.");
-          }),
+          ensureParserMastersLoaded()
+            .then(() => initMasterProductService())
+            .catch((e) => {
+              console.warn("[parser] Gagal memuat data master:", e);
+              showToast("⚠️ Data master apotek/produk gagal dimuat. Muat ulang halaman bila kategori tampak salah.");
+            }),
         ]);
         if (cached?.paretoCache) {
           cachedParetoRef.current = cached.paretoCache;
@@ -3943,6 +3953,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         hasPrekursor: Boolean((rec as any)._hasPrekursor),
         hasOOT: Boolean((rec as any)._hasOOT),
         hasCCP: Boolean((rec as any)._hasCCP),
+        hasPKRT: Boolean((rec as any)._hasPKRT),
         hasAlkes: Boolean((rec as any)._hasAlkes),
         hasFarma: Boolean((rec as any)._hasFarma),
         isDoubleInv: isGroupDouble,
@@ -4454,7 +4465,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
         dateRangeStr: "-",
         katCounts: { "1P": 0, "2P": 0, "3P": 0, "DK": 0, "LK": 0 },
         jenisCounts: { DOO: 0, ORA: 0 } as Record<"DOO" | "ORA", number>,
-        prodCounts: { PREKURSOR: 0, OOT: 0, CCP: 0, ALKES: 0, FARMA: 0 } as Record<string, number>,
+        prodCounts: { PREKURSOR: 0, OOT: 0, CCP: 0, PKRT: 0, ALKES: 0, FARMA: 0 } as Record<string, number>,
         topCustomers: [] as ParetoCustomerItem[],
         paretoCategories: [] as ParetoCategoryItem[],
         paretoProducts: [] as ParetoProductItem[],
@@ -4483,7 +4494,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
       soSet: new Set<string>(),
       katCounts: { "1P": 0, "2P": 0, "3P": 0, "DK": 0, "LK": 0 } as Record<string, number>,
       jenisCounts: { DOO: 0, ORA: 0 } as Record<"DOO" | "ORA", number>,
-      prodCounts: { PREKURSOR: 0, OOT: 0, CCP: 0, ALKES: 0, FARMA: 0 } as Record<string, number>,
+      prodCounts: { PREKURSOR: 0, OOT: 0, CCP: 0, PKRT: 0, ALKES: 0, FARMA: 0 } as Record<string, number>,
     });
 
     const mbiBucket = createBucket();
@@ -4849,6 +4860,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
     if (klasFilter === "prekursor") result = result.filter((g) => g.hasPrekursor);
     else if (klasFilter === "oot") result = result.filter((g) => g.hasOOT);
     else if (klasFilter === "ccp") result = result.filter((g) => g.hasCCP);
+    else if (klasFilter === "pkrt") result = result.filter((g) => g.hasPKRT);
     else if (klasFilter === "alkes") result = result.filter((g) => g.hasAlkes);
     else if (klasFilter === "farma") result = result.filter((g) => g.hasFarma);
 
@@ -8351,6 +8363,7 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
             <option value="prekursor">Prekursor</option>
             <option value="oot">OOT</option>
             <option value="ccp">CCP (Cold Chain)</option>
+            <option value="pkrt">PKRT</option>
             <option value="alkes">Alkes</option>
             <option value="farma">Farma</option>
           </select>
@@ -9174,6 +9187,8 @@ function mergeKumulatifDocs(existing: FirestoreFakturDoc[], incoming: FirestoreF
           onUpdateCategory={handleUpdateProductCategory}
           isReadOnly={currentUser?.role === "readonly"}
           isDarkMode={isDarkMode}
+          currentUser={currentUser}
+          showToast={showToast}
         />
       )}
       <LoginModal

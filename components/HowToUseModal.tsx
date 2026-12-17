@@ -317,12 +317,12 @@ export default function HowToUseModal({
                     Aturan Kategori Mayoritas Produk (Dominant Rule)
                   </h4>
                   <p className={`text-[11px] leading-relaxed mb-2 ${isDark ? "text-slate-300" : "text-slate-600"}`}>
-                    Kategori header faktur (<strong>FARMA, ALKES, CCP, PREKURSOR, OOT</strong>) dihitung berdasarkan <strong>mayoritas item obat terbanyak</strong>:
+                    Kategori header faktur (<strong>FARMA, ALKES, CCP, PREKURSOR, OOT, PKRT</strong>) dihitung berdasarkan <strong>mayoritas item obat terbanyak</strong>:
                   </p>
                   <div className={`p-2.5 rounded-lg border text-[11px] ${
                     isDark ? "bg-[#0e1628] border-slate-800" : "bg-slate-50 border-slate-200"
                   }`}>
-                    Jika faktur memuat 15 obat Farma dan 1 alkohol (Alkes), sistem mencapnya sebagai <strong className="text-emerald-600 dark:text-emerald-400">FARMA</strong> (bukan Alkes sepihak). Urutan pemutus imbang: <code>CCP &gt; PREKURSOR &gt; OOT &gt; FARMA &gt; ALKES</code>.
+                    Jika faktur memuat 15 obat Farma dan 1 alkohol (Alkes), sistem mencapnya sebagai <strong className="text-emerald-600 dark:text-emerald-400">FARMA</strong> (bukan Alkes sepihak). Urutan pemutus imbang: <code>CCP &gt; PREKURSOR &gt; OOT &gt; PKRT &gt; FARMA &gt; ALKES</code>.
                   </div>
                 </div>
 
@@ -661,7 +661,7 @@ export default function HowToUseModal({
                   }`}>
                     <strong className={isDark ? "text-amber-400 font-bold" : "text-amber-700 font-bold"}>Prioritas Khusus (Tie-Breaker):</strong> Jika jumlah item seimbang, urutan prioritas ketat adalah: <code className={`font-bold px-1.5 py-0.5 rounded border ${
                       isDark ? "bg-slate-800 border-slate-700 text-slate-200" : "bg-slate-100 border-slate-300 text-slate-800"
-                    }`}>CCP &gt; PREKURSOR &gt; OOT &gt; FARMA &gt; ALKES</code>.
+                    }`}>CCP &gt; PREKURSOR &gt; OOT &gt; PKRT &gt; FARMA &gt; ALKES</code>.
                   </div>
                 </div>
               </div>

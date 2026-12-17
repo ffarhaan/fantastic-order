@@ -163,9 +163,10 @@ Dokumen ini adalah acuan baku dan permanen untuk seluruh pengembangan, pemelihar
    - **Kalkulasi Berbasis Mayoritas**: Kategori produk pada faktur dihitung berdasarkan kategori terbanyak dari seluruh item obat/barang dalam faktur tersebut:
      - Barang dominan FARMA $\rightarrow$ Kategori Faktur **FARMA**.
      - Barang dominan ALKES $\rightarrow$ Kategori Faktur **ALKES**.
-     - Begitu juga untuk **CCP**, **PREKURSOR**, dan **OOT**.
+     - Begitu juga untuk **CCP**, **PREKURSOR**, **OOT**, dan **PKRT**.
    - **DILARANG KERAS Menghakimi Sepihak**: Dilarang mencap seluruh faktur sebagai ALKES hanya karena terdapat 1 item alkes (misal alkohol/swab) sementara 20 item lainnya adalah obat farmasi.
-   - **Prioritas Tie-Breaker**: Jika jumlah item antar kategori sama persis, urutan penentu adalah `CCP > PREKURSOR > OOT > FARMA > ALKES`.
+   - **Prioritas Tie-Breaker**: Jika jumlah item antar kategori sama persis, urutan penentu adalah `CCP > PREKURSOR > OOT > PKRT > FARMA > ALKES`.
+   - *(Perubahan 17-12-2026 atas persetujuan eksplisit user: kategori **PKRT** ditambahkan sebagai kategori ke-6, posisi tie-breaker sebelum FARMA. Nilai `PRE` di file master produk dibaca sebagai `PREKURSOR`.)*
    - **Dukungan Resmi Oracle PPIC & Bentuk Sediaan**: Sistem wajib membaca kolom resmi Oracle PPIC (Kolom 16 `Segmentation` & Kolom 13 `Nama Kategori Product`) serta memprioritaskan bentuk sediaan farmasi (`TABLET`, `KAPSUL`, `SIRUP`, `INJEKSI`, `SALEP`, `KRIM`, `INFUS`, dll) agar obat farma tidak salah terbaca alkes.
 
 #### F. Navigasi & Shortcut Keyboard
@@ -193,11 +194,18 @@ Dokumen ini adalah acuan baku dan permanen untuk seluruh pengembangan, pemelihar
 
 #### H. Master Produk & Category Overrides Retention (LOCKED TOTAL)
 1. **Fitur Master Produk**:
-   - Pengguna admin dapat mencari, memfilter, dan mengubah kategori produk (`FARMA`, `ALKES`, `CCP`, `PREKURSOR`, `OOT`) langsung melalui modal Master Produk atau inline dropdown pada baris detail faktur.
+   - Pengguna admin dapat mencari, memfilter, dan mengubah kategori produk (`FARMA`, `ALKES`, `CCP`, `PREKURSOR`, `OOT`, `PKRT`) langsung melalui modal Master Produk atau inline dropdown pada baris detail faktur.
    - Perubahan disimpan permanen ke dokumen `app_data/product_category_overrides` di Firestore.
 2. **Jaminan Anti-Kembali ke Awal Saat Upload File Baru**:
    - Fungsi `getProductCategory`, `parseXXCUST`, dan `parseExcelFile` WAJIB selalu membaca dan memprioritaskan pemetaan dari `product_category_overrides`.
    - Kategori produk yang telah diubah secara kustom oleh pengguna TIDAK BOLEH kembali ke nilai default saat file excel baru diunggah di kemudian hari.
+3. **Upload Master Produk (ditambahkan 17-12-2026 atas persetujuan user)**:
+   - Owner & Admin dapat mengunggah file Excel master produk dari modal Master Produk tanpa deploy. Seluruh sheet & baris dibaca (Full-Read), lalu pratinjau (produk baru, kategori berubah, tidak ada di file, baris bermasalah) wajib tampil sebelum disimpan.
+   - Master baru DIGABUNG dengan master aktif: produk lama yang tidak ada di file tetap disimpan; produk dengan kode sama ditimpa oleh file. Baris tanpa Nama Barang atau dengan kategori tidak dikenal tidak disimpan dan ditampilkan.
+   - Disimpan sebagai versi baru di tabel TiDB `master_product_versions` (versi lama tidak diubah dan bisa dipakai lagi), serta dicatat di Log Aktivitas.
+   - Override kategori kustom (`product_category_overrides`) TETAP menang di atas master versi mana pun.
+   - Master baru hanya berlaku untuk faktur yang diupload sesudahnya. Kategori faktur yang sudah tersimpan TIDAK diubah.
+   - Kecepatan (Sec 10): nomor versi master ikut di respons `/api/tidb?action=check` yang sudah ada (tanpa request tambahan). Master diunduh sekali per versi dan disimpan di IndexedDB browser. Gagal memuat → tetap memakai master sebelumnya/bawaan dan peringatan ditampilkan (zero silent failures).
 
 #### I. Sistem Hak Akses Pengguna & Keamanan Password (User Roles & Auth - LOCKED)
 1. **Daftar Pengguna Resmi**:
@@ -290,7 +298,7 @@ Dokumen ini adalah acuan baku dan permanen untuk seluruh pengembangan, pemelihar
   1. `app_data/metadata`: Menyimpan `invoiceProgression`, `totalInvoices`, `totalChunks`, `chunkIds`, `updatedAt`, `lastUploadNotification`.
   2. `app_data/print_state_partitions`: Status cetak dipecah per partisi (5.000 key per partisi) untuk menjamin kapasitas puluhan ribu faktur tanpa batas limit Firestore.
   3. `app_data/category_overrides`: Menyimpan pemetaan kustom kategori apotek/faktur (`1P`, `2P`, `3P`).
-  4. `app_data/product_category_overrides`: Menyimpan pemetaan kustom kategori produk (`FARMA`, `ALKES`, `CCP`, `PREKURSOR`, `OOT`).
+  4. `app_data/product_category_overrides`: Menyimpan pemetaan kustom kategori produk (`FARMA`, `ALKES`, `CCP`, `PREKURSOR`, `OOT`, `PKRT`).
   5. `app_data/user_credentials`: Menyimpan password pengguna terenkripsi.
   6. `app_data/active_presence`: Menyimpan heartbeat real-time siapa saja pengguna yang sedang ON.
   7. `faktur_chunks/chunk_{idx}`: Menyimpan data faktur yang dipecah per chunk (<500 KB per chunk).
@@ -314,7 +322,7 @@ Dokumen ini secara permanen mengunci prinsip efisiensi kuota dan kompresi data u
    - Status cetak dan timestamp selesai cetak WAJIB diisolasi pada dokumen partisi terpisah (`print_state_partitions`).
    - Menandai cetak faktur HANYA menulis dokumen kecil (< 5 KB), dan DILARANG KERAS memicu penulisan ulang seluruh chunk data faktur.
 4. **Pemrosesan Murni di Memori Klien (Zero-Read Filtering & Sorting - LOCKED)**:
-   - Seluruh operasi pencarian keyword, filtering (ALKES, OOT, CCP, PREKURSOR, FARMA, Belum Cetak, Retur), pengurutan, dan paginasi WAJIB diproses 100% di memori browser (RAM perangkat).
+   - Seluruh operasi pencarian keyword, filtering (ALKES, OOT, CCP, PREKURSOR, PKRT, FARMA, Belum Cetak, Retur), pengurutan, dan paginasi WAJIB diproses 100% di memori browser (RAM perangkat).
    - Memastikan **0 reads tambahan** ke database saat pengguna berinteraksi dengan tabel.
 
 ---
@@ -543,7 +551,7 @@ Bagian ini adalah aturan permanen yang mengikat seluruh modul sinkronisasi, data
      - Nama Barang (`item_description`)
      - Kuantitas & Satuan (`qty` & `uom`)
      - Nomor LOT (`lot_number`)
-     - Kategori Produk (`FARMA`, `ALKES`, `PREKURSOR`, `OOT`, `CCP`)
+     - Kategori Produk (`FARMA`, `ALKES`, `PREKURSOR`, `OOT`, `CCP`, `PKRT`)
      - Harga Satuan & Total Harga DPP (`total_harga`)
    - Jumlah total akumulasi rupiah seluruh baris rincian obat wajib cocok 100% hingga angka sen terakhir dengan total nilai faktur Oracle (`DPP`).
 

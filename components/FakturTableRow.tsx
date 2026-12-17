@@ -774,6 +774,10 @@ const FakturTableRow = React.memo(
                                       ? isDarkMode
                                         ? "bg-purple-950/70 text-purple-200 border-purple-700/70"
                                         : "bg-purple-50 text-purple-800 border-purple-300"
+                                      : (it.kategoriProduk || "FARMA").toUpperCase() === "PKRT"
+                                      ? isDarkMode
+                                        ? "bg-pink-950/70 text-pink-200 border-pink-700/70"
+                                        : "bg-pink-50 text-pink-800 border-pink-300"
                                       : isDarkMode
                                       ? "bg-[#182542] text-slate-200 border-slate-700"
                                       : "bg-slate-50 text-slate-800 border-slate-200"
@@ -784,6 +788,7 @@ const FakturTableRow = React.memo(
                                   <option value="CCP">CCP</option>
                                   <option value="PREKURSOR">PREKURSOR</option>
                                   <option value="OOT">OOT</option>
+                                  <option value="PKRT">PKRT</option>
                                 </select>
                               )}
                             </td>

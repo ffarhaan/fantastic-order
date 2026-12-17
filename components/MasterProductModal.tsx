@@ -1,8 +1,11 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import masterProductList from "@/lib/masterProduct.json";
-import { normalize } from "@/lib/parser";
+import { normalize, getActiveProductMaster, getActiveProductMasterInfo } from "@/lib/parser";
+import { subscribeMasterProductChange } from "@/lib/masterProductService";
+import { isOwnerUser, isCoAdminUser } from "@/lib/firestoreService";
+import MasterProductUploadPanel from "./MasterProductUploadPanel";
 
 interface ProductItem {
   kodeBarang?: string;
@@ -46,6 +49,8 @@ export default function MasterProductModal({
   onUpdateCategory,
   isReadOnly,
   isDarkMode,
+  currentUser,
+  showToast,
 }: {
   isOpen: boolean;
   onClose: () => void;
@@ -53,12 +58,26 @@ export default function MasterProductModal({
   onUpdateCategory?: (code: string, name: string, newCategory: string) => void;
   isReadOnly?: boolean;
   isDarkMode?: boolean;
+  currentUser?: { name?: string; email?: string } | null;
+  showToast?: (msg: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const [catFilter, setCatFilter] = useState<string>("all");
   const [page, setPage] = useState(0);
 
-  const productData = masterProductList as ProductItem[];
+  // Master yang sedang dipakai aplikasi (versi database bila sudah ada upload, selain itu master bawaan).
+  const [masterTick, setMasterTick] = useState(0);
+  useEffect(() => subscribeMasterProductChange(() => setMasterTick((t) => t + 1)), []);
+  const productData = useMemo(() => {
+    const active = getActiveProductMaster() as ProductItem[];
+    return active.length > 0 ? active : (masterProductList as ProductItem[]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [masterTick]);
+  const masterInfo = useMemo(() => getActiveProductMasterInfo(), [masterTick]);
+  const uploaderName = String(currentUser?.name || currentUser?.email || "");
+  const uploaderRole = isOwnerUser(uploaderName) ? "owner" : isCoAdminUser(uploaderName) ? "admin" : "";
+  const canUploadMaster = !isReadOnly && uploaderRole !== "";
+  const [showUpload, setShowUpload] = useState(false);
 
   const filtered = useMemo(() => {
     let list = productData;
@@ -112,10 +131,30 @@ export default function MasterProductModal({
                 </span>
               </h2>
               <p className={`text-xs ${isDarkMode ? "text-slate-400" : "text-slate-500"}`}>
-                Database Klasifikasi Kategori Produk (FARMA / ALKES / CCP / PREKURSOR / OOT) — Ubah & Simpan Permanen
+                Database Klasifikasi Kategori Produk (FARMA / ALKES / CCP / PREKURSOR / OOT / PKRT) — Ubah & Simpan Permanen
+              </p>
+              <p className={`text-[11px] mt-0.5 ${isDarkMode ? "text-slate-500" : "text-slate-400"}`}>
+                {masterInfo.version > 0
+                  ? `Master versi ${masterInfo.version}${masterInfo.created_by ? ` · diupload ${masterInfo.created_by}` : ""}${
+                      masterInfo.created_at ? ` · ${new Date(masterInfo.created_at).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })}` : ""
+                    }`
+                  : "Master bawaan aplikasi (belum ada upload master produk)"}
               </p>
             </div>
           </div>
+          <div className="flex items-center gap-2">
+          {canUploadMaster && (
+            <button
+              onClick={() => setShowUpload((v) => !v)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                showUpload
+                  ? isDarkMode ? "bg-[#1b2b4b] border-slate-600 text-slate-200" : "bg-slate-100 border-slate-300 text-slate-700"
+                  : "bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700"
+              }`}
+            >
+              {showUpload ? "← Kembali ke Daftar" : "⬆ Upload Master Produk"}
+            </button>
+          )}
           <button
             onClick={onClose}
             className={`w-8 h-8 rounded-lg flex items-center justify-center text-lg font-bold transition-colors ${
@@ -124,7 +163,21 @@ export default function MasterProductModal({
           >
             ✕
           </button>
+          </div>
         </div>
+
+        {showUpload && canUploadMaster ? (
+          <MasterProductUploadPanel
+            isDarkMode={isDarkMode}
+            user={{ name: uploaderName, role: uploaderRole }}
+            onSaved={(msg) => {
+              showToast?.(msg);
+              setShowUpload(false);
+              setPage(0);
+            }}
+          />
+        ) : (
+        <>
 
         {/* Modal Filter & Search Bar */}
         <div className={`p-4 border-b grid grid-cols-1 sm:grid-cols-3 gap-3 ${
@@ -147,7 +200,7 @@ export default function MasterProductModal({
           </div>
 
           <div className={`flex items-center gap-1 p-1 rounded-xl overflow-x-auto ${isDarkMode ? "bg-[#142038] border border-slate-700/80" : "bg-slate-100"}`}>
-            {(["all", "FARMA", "ALKES", "CCP", "PREKURSOR", "OOT"] as const).map((k) => (
+            {(["all", "FARMA", "ALKES", "CCP", "PREKURSOR", "OOT", "PKRT"] as const).map((k) => (
               <button
                 key={k}
                 onClick={() => {
@@ -219,6 +272,8 @@ export default function MasterProductModal({
                                 ? (isDarkMode ? "bg-amber-950/80 text-amber-300 border-amber-700/60" : "bg-amber-50 text-amber-900 border-amber-200")
                                 : cat === "OOT"
                                 ? (isDarkMode ? "bg-purple-950/80 text-purple-300 border-purple-700/60" : "bg-purple-50 text-purple-900 border-purple-200")
+                                : cat === "PKRT"
+                                ? (isDarkMode ? "bg-pink-950/80 text-pink-300 border-pink-700/60" : "bg-pink-50 text-pink-900 border-pink-200")
                                 : (isDarkMode ? "bg-indigo-950/80 text-indigo-300 border-indigo-700/60" : "bg-indigo-50 text-indigo-700 border-indigo-200")
                             }`}
                           >
@@ -241,6 +296,8 @@ export default function MasterProductModal({
                                   ? (isDarkMode ? "bg-amber-950/80 text-amber-300 border-amber-700/70" : "bg-amber-50 text-amber-800 border-amber-300")
                                   : cat === "OOT"
                                   ? (isDarkMode ? "bg-purple-950/80 text-purple-300 border-purple-700/70" : "bg-purple-50 text-purple-800 border-purple-300")
+                                  : cat === "PKRT"
+                                  ? (isDarkMode ? "bg-pink-950/80 text-pink-300 border-pink-700/70" : "bg-pink-50 text-pink-800 border-pink-300")
                                   : (isDarkMode ? "bg-[#142038] text-slate-200 border-slate-700" : "bg-white text-slate-800 border-slate-300")
                               }`}
                             >
@@ -249,6 +306,7 @@ export default function MasterProductModal({
                               <option value="CCP">CCP</option>
                               <option value="PREKURSOR">PREKURSOR</option>
                               <option value="OOT">OOT</option>
+                              <option value="PKRT">PKRT</option>
                             </select>
                             {isCustom && (
                               <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-teal-500/20 text-teal-400 border border-teal-500/30 whitespace-nowrap">
@@ -298,6 +356,8 @@ export default function MasterProductModal({
               </button>
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
     </div>

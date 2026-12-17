@@ -116,6 +116,7 @@ export interface FakturGroup {
   hasPrekursor: boolean;
   hasOOT: boolean;
   hasCCP: boolean;
+  hasPKRT?: boolean;
   hasAlkes: boolean;
   hasFarma: boolean;
   isDoubleInv: boolean;

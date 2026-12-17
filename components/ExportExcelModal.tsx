@@ -34,7 +34,7 @@ interface ExportExcelModalProps {
   initialJenisFilter?: "all" | "ORA" | "DOO";
   initialKatFilter?: "all" | "1P" | "2P" | "3P";
   initialDklkFilter?: "all" | "DK" | "LK";
-  initialKlasFilter?: "all" | "prekursor" | "oot" | "ccp" | "alkes" | "farma";
+  initialKlasFilter?: "all" | "prekursor" | "oot" | "ccp" | "pkrt" | "alkes" | "farma";
   initialSearch?: string;
   resolveChecker?: (g: FakturGroup) => CheckerResolvedInfo | null;
 }
@@ -168,7 +168,7 @@ export default function ExportExcelModal({
   const [jenisFilter, setJenisFilter] = useState<"all" | "ORA" | "DOO">("all");
   const [katFilter, setKatFilter] = useState<"all" | "1P" | "2P" | "3P">("all");
   const [dklkFilter, setDklkFilter] = useState<"all" | "DK" | "LK">("all");
-  const [klasFilter, setKlasFilter] = useState<"all" | "prekursor" | "oot" | "ccp" | "alkes" | "farma">("all");
+  const [klasFilter, setKlasFilter] = useState<"all" | "prekursor" | "oot" | "ccp" | "pkrt" | "alkes" | "farma">("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [specialFilter, setSpecialFilter] = useState<ExportSpecialFilter>("all");
   const [splitSpecialSheets, setSplitSpecialSheets] = useState<boolean>(false);
@@ -250,6 +250,7 @@ export default function ExportExcelModal({
       if (klasFilter === "prekursor" && !g.hasPrekursor) return false;
       if (klasFilter === "oot" && !g.hasOOT) return false;
       if (klasFilter === "ccp" && !g.hasCCP) return false;
+      if (klasFilter === "pkrt" && !g.hasPKRT) return false;
       if (klasFilter === "alkes" && !g.hasAlkes) return false;
       if (klasFilter === "farma" && !g.hasFarma) return false;
       if (q) {
@@ -1075,6 +1076,7 @@ export default function ExportExcelModal({
                         <option value="ccp">CCP</option>
                         <option value="prekursor">PREKURSOR</option>
                         <option value="oot">OOT</option>
+                        <option value="pkrt">PKRT</option>
                       </select>
 
                       <select

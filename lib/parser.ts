@@ -110,10 +110,95 @@ const master2PNameSet = new Set<string>();
 // 2P lookup structures (MAI)
 const master2PNameSetMAI = new Set<string>();
 
-// Product Category lookup structures (FARMA / ALKES / CCP / PREKURSOR / OOT)
+// Product Category lookup structures (FARMA / ALKES / CCP / PREKURSOR / OOT / PKRT)
 const productCodeMap: Record<string, string> = {};
 const productNameMap: Record<string, string> = {};
 const productList: Array<{ norm: string; cat: string }> = [];
+
+export interface MasterProductItem {
+  kodeBarang?: string;
+  kodeOracle?: string | number;
+  kodeAccurate?: string | number;
+  namaBarang: string;
+  kategori: string;
+  klasifikasi?: string;
+  kategoriWarehouse?: string;
+  aktifOracle?: string;
+  cekLasa?: string;
+}
+
+/** Daftar master produk yang sedang dipakai (bawaan aplikasi, atau versi yang diunggah ke database). */
+let activeProductMaster: MasterProductItem[] = [];
+let activeProductMasterInfo: { version: number; created_at?: string; created_by?: string; source_note?: string } = { version: 0 };
+
+function rebuildProductMaps(list: MasterProductItem[]): void {
+  for (const k of Object.keys(productCodeMap)) delete productCodeMap[k];
+  for (const k of Object.keys(productNameMap)) delete productNameMap[k];
+  productList.length = 0;
+  list.forEach((p) => {
+    const cat = String(p.kategori || "").trim().toUpperCase();
+    const codes = [p.kodeBarang, p.kodeOracle, p.kodeAccurate].filter(Boolean);
+    codes.forEach((c) => {
+      const cleanCode = String(c).trim();
+      if (cleanCode) {
+        productCodeMap[cleanCode] = cat;
+        const numOnly = cleanCode.replace(/[^0-9]/g, "");
+        if (numOnly) productCodeMap[numOnly] = cat;
+      }
+    });
+
+    if (p.namaBarang) {
+      const norm = normalize(p.namaBarang);
+      productNameMap[norm] = cat;
+      if (norm.length >= 8) {
+        productList.push({ norm, cat });
+      }
+    }
+  });
+  activeProductMaster = list;
+}
+
+function clearProductCategoryCaches(): void {
+  prekOotCache.clear();
+  baseProductCategoryCache.clear();
+}
+
+/** Master produk yang sedang aktif (untuk halaman Master Produk). */
+export function getActiveProductMaster(): MasterProductItem[] {
+  return activeProductMaster;
+}
+export function getActiveProductMasterInfo() {
+  return activeProductMasterInfo;
+}
+
+/**
+ * Pakai master produk versi database (hasil upload Owner/Admin). Hanya mengganti kamus kode/nama produk;
+ * override kategori manual (productOverrides) tetap diprioritaskan di getProductCategory (LOCKED_RULES H.2).
+ */
+export async function applyProductMaster(
+  list: MasterProductItem[],
+  info: { version: number; created_at?: string; created_by?: string; source_note?: string }
+): Promise<void> {
+  await ensureParserMastersLoaded();
+  rebuildProductMaps(list);
+  activeProductMasterInfo = info;
+  clearProductCategoryCaches();
+}
+
+// Sinkronisasi master produk yang sedang berjalan; parseExcelFile menunggu ini agar upload memakai master terbaru.
+let pendingProductMasterSync: Promise<unknown> | null = null;
+export function setPendingProductMasterSync(p: Promise<unknown> | null): void {
+  pendingProductMasterSync = p;
+}
+export async function waitForProductMasterSync(): Promise<void> {
+  if (pendingProductMasterSync) {
+    try {
+      await pendingProductMasterSync;
+    } catch {
+      /* kegagalan ditampilkan oleh masterProductService */
+    }
+  }
+}
 
 const prekOotCache = new Map<string, "Prekursor" | "OOT" | null>();
 const baseProductCategoryCache = new Map<string, string>();
@@ -129,7 +214,7 @@ export function getPrekursorOOTClassification(itemDescription?: string, itemCode
       const cat = productCodeMap[cleanCode] || productCodeMap[cleanCode.replace(/[^0-9]/g, "")];
       if (cat === "PREKURSOR") return "Prekursor";
       if (cat === "OOT") return "OOT";
-      if (cat === "FARMA" || cat === "ALKES" || cat === "CCP") return null;
+      if (cat === "FARMA" || cat === "ALKES" || cat === "CCP" || cat === "PKRT") return null;
     }
 
     if (itemDescription) {
@@ -138,7 +223,7 @@ export function getPrekursorOOTClassification(itemDescription?: string, itemCode
         const cat = productNameMap[norm];
         if (cat === "PREKURSOR") return "Prekursor";
         if (cat === "OOT") return "OOT";
-        if (cat === "FARMA" || cat === "ALKES" || cat === "CCP") return null;
+        if (cat === "FARMA" || cat === "ALKES" || cat === "CCP" || cat === "PKRT") return null;
       }
     }
 
@@ -292,9 +377,9 @@ export function getProductCategory(
  * - Kategori produk pada faktur dihitung berdasarkan kategori terbanyak dari seluruh item obat/barang:
  *   - Mayoritas FARMA -> FARMA
  *   - Mayoritas ALKES -> ALKES
- *   - Begitu juga CCP, PREKURSOR, OOT.
+ *   - Begitu juga CCP, PREKURSOR, OOT, PKRT.
  * - DILARANG menghakimi sepihak mencap faktur sebagai ALKES hanya karena ada 1 item alkes di antara obat-obatan farma.
- * - Prioritas Tie-Breaker: CCP > PREKURSOR > OOT > FARMA > ALKES.
+ * - Prioritas Tie-Breaker: CCP > PREKURSOR > OOT > PKRT > FARMA > ALKES (PKRT ditambahkan 17-12-2026 atas persetujuan user).
  */
 export function calculateDominantCategory(
   items: Array<{ kategori_produk?: string; kategoriProduk?: string; [key: string]: unknown }>
@@ -308,7 +393,7 @@ export function calculateDominantCategory(
     katCounts[k] = (katCounts[k] || 0) + 1;
   }
 
-  const priorityOrder = ["CCP", "PREKURSOR", "OOT", "FARMA", "ALKES"];
+  const priorityOrder = ["CCP", "PREKURSOR", "OOT", "PKRT", "FARMA", "ALKES"];
   let dominantKat = "FARMA";
   let maxCount = -1;
 
@@ -541,33 +626,10 @@ export function ensureParserMastersLoaded(): Promise<void> {
         if (item.namaApotek) master2PNameSetMAI.add(normalize(item.namaApotek));
       });
 
-      (masterProduct as Array<{
-        kodeBarang?: string;
-        kodeOracle?: string | number;
-        kodeAccurate?: string | number;
-        namaBarang: string;
-        kategori: string;
-      }>).forEach((p) => {
-        const cat = String(p.kategori || "").trim().toUpperCase();
-        const codes = [p.kodeBarang, p.kodeOracle, p.kodeAccurate].filter(Boolean);
-        codes.forEach((c) => {
-          const cleanCode = String(c).trim();
-          if (cleanCode) {
-            productCodeMap[cleanCode] = cat;
-            const numOnly = cleanCode.replace(/[^0-9]/g, "");
-            if (numOnly) productCodeMap[numOnly] = cat;
-          }
-        });
-
-        if (p.namaBarang) {
-          const norm = normalize(p.namaBarang);
-          productNameMap[norm] = cat;
-          if (norm.length >= 8) {
-            productList.push({ norm, cat });
-          }
-        }
-      });
-
+      // Master produk bawaan; bila versi database sudah diterapkan lebih dulu, versi itu yang tetap dipakai.
+      if (activeProductMasterInfo.version === 0) {
+        rebuildProductMaps(masterProduct as MasterProductItem[]);
+      }
 
       // Kosongkan cache hasil hitung yang mungkin dibuat sebelum master siap.
       dklkCache.clear();
@@ -1308,6 +1370,7 @@ export async function parseExcelFile(
 ): Promise<FakturRecord[]> {
   // Data master wajib siap sebelum membaca file (Full-Read & Zero-Assumption Mandate).
   await ensureParserMastersLoaded();
+  await waitForProductMasterSync();
   // Prevent browser crash / OOM on massive multi-month Oracle files (> 30 MB)
   if (file.size > 30 * 1024 * 1024) {
     throw new Error(

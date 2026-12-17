@@ -295,6 +295,12 @@ let activeCheckPromise: Promise<{ upToDate: boolean; totalCount: number; maxUpda
 let lastCheckTime = 0;
 let lastCheckResult: { upToDate: boolean; totalCount: number; maxUpdated: number; snapshotVersion?: number } | null = null;
 
+// Nomor versi master produk ikut di respons check (tanpa request tambahan); lib/masterProductService mendengarkan.
+let masterProductVersionListener: ((version: number) => void) | null = null;
+export function setMasterProductVersionListener(cb: ((version: number) => void) | null): void {
+  masterProductVersionListener = cb;
+}
+
 export async function checkTiDBUpdates(
   clientCount: number,
   clientUpdated: number
@@ -314,6 +320,9 @@ export async function checkTiDBUpdates(
       if (!res.ok) return null;
       const data = await res.json();
       if (data.success) {
+        if (masterProductVersionListener && Number(data.masterProductVersion) > 0) {
+          try { masterProductVersionListener(Number(data.masterProductVersion)); } catch {}
+        }
         const totalCount = Number(data.totalCount || 0);
         const maxUpdated = Number(data.maxUpdated || 0);
         const snapshotVersion = Number(data.snapshotVersion || maxUpdated || 0);

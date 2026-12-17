@@ -12,6 +12,55 @@ export const dynamic = "force-dynamic";
 // Short-term in-memory cache to protect against rapid client loops
 let memoryQcReportsCache: Record<string, { payload: any; ts: number }> = {};
 let memoryCheckCache: { payload: any; ts: number } | null = null;
+
+// ==========================================
+// MASTER PRODUK (versi di database, diunggah Owner/Admin lewat halaman Master Produk)
+// Versi tidak pernah diubah setelah disimpan; "kembalikan" = simpan salinan versi lama sebagai versi baru.
+// ==========================================
+let masterProductVersionCache: { version: number; ts: number } | null = null;
+async function ensureMasterProductTable(conn: any): Promise<void> {
+  await conn.execute(`
+    CREATE TABLE IF NOT EXISTS master_product_versions (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      created_by VARCHAR(128),
+      product_count INT DEFAULT 0,
+      source_note VARCHAR(255),
+      restored_from BIGINT NULL,
+      data_json LONGTEXT
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+  `);
+}
+// TiDB mengirim TIMESTAMP dalam UTC tanpa penanda zona; tandai UTC agar browser menampilkan jam WIB yang benar.
+function toUtcIso(v: any): string {
+  if (!v) return "";
+  if (v instanceof Date) return v.toISOString();
+  const t = String(v).trim();
+  return /[zZ]|[+-]\d\d:?\d\d$/.test(t) ? t : t.replace(" ", "T") + "Z";
+}
+// LOCKED_RULES (Zero System-Print): status "sudah cetak" baru boleh disimpan bila ada nama user pencetak.
+function hasValidPrinterName(v: unknown): boolean {
+  const t = String(v ?? "").trim();
+  return t !== "" && t !== "-" && t.toLowerCase() !== "null" && t.toLowerCase() !== "undefined";
+}
+// Tabel belum ada = belum pernah ada upload (dibuat saat Simpan pertama), bukan error.
+function isMissingTableError(e: any): boolean {
+  const m = String(e?.message || e || "");
+  return /doesn.t exist|1146/i.test(m);
+}
+async function getLatestMasterProductVersion(conn: any): Promise<number> {
+  const now = Date.now();
+  if (masterProductVersionCache && now - masterProductVersionCache.ts < 20000) return masterProductVersionCache.version;
+  let version = 0;
+  try {
+    const rows = (await conn.execute("SELECT MAX(id) AS v FROM master_product_versions")) as Array<{ v: number | null }>;
+    version = Number(rows?.[0]?.v || 0);
+  } catch {
+    version = 0; // tabel belum ada = belum pernah ada upload; aplikasi memakai master bawaan
+  }
+  masterProductVersionCache = { version, ts: now };
+  return version;
+}
 let memoryLiteSnapshotCache: { totalCount: number; maxUpdated: number; jsonStr: string; gzipBuf: Buffer; ts: number } | null = null;
 let memorySnapshotVersion: { val: number; ts: number } | null = null;
 function invalidateFaktursMemoryCache() {
@@ -1576,6 +1625,7 @@ export async function GET(req: Request) {
 
       const isUpToDate = clientCount === totalCount && totalCount > 0 && clientUpdated > 0 && clientUpdated >= maxUpdated;
       const snapshotVersion = await getStableSnapshotVersion(conn, maxUpdated);
+      const masterProductVersion = await getLatestMasterProductVersion(conn);
 
       return compressedJsonResponse(
         req,
@@ -1585,6 +1635,7 @@ export async function GET(req: Request) {
           totalCount,
           maxUpdated,
           snapshotVersion,
+          masterProductVersion,
         },
         {
           "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -1592,6 +1643,54 @@ export async function GET(req: Request) {
           "Vercel-CDN-Cache-Control": "private, no-cache",
         }
       );
+    }
+
+    if (action === "master_product_get") {
+      const reqVersion = Number(searchParams.get("version") || 0);
+      const rows = (await conn.execute(
+        reqVersion > 0
+          ? "SELECT id, created_at, created_by, product_count, source_note, data_json FROM master_product_versions WHERE id = ? LIMIT 1"
+          : "SELECT id, created_at, created_by, product_count, source_note, data_json FROM master_product_versions ORDER BY id DESC LIMIT 1",
+        reqVersion > 0 ? [reqVersion] : []
+      ).catch((e: any) => (isMissingTableError(e) ? [] : Promise.reject(e)))) as any[];
+      const row = rows?.[0];
+      if (!row) return Response.json({ success: true, version: 0, products: null });
+      let products: unknown[] = [];
+      try {
+        products = JSON.parse(String(row.data_json || "[]"));
+      } catch {
+        return Response.json({ success: false, error: "Data master produk versi ini rusak." }, { status: 500 });
+      }
+      return compressedJsonResponse(
+        req,
+        {
+          success: true,
+          version: Number(row.id),
+          created_at: toUtcIso(row.created_at),
+          created_by: row.created_by,
+          product_count: Number(row.product_count || 0),
+          source_note: row.source_note || "",
+          products,
+        },
+        reqVersion > 0 ? { "Cache-Control": "private, max-age=31536000, immutable" } : { "Cache-Control": "private, no-cache" }
+      );
+    }
+
+    if (action === "master_product_versions") {
+      const rows = (await conn.execute(
+        "SELECT id, created_at, created_by, product_count, source_note, restored_from FROM master_product_versions ORDER BY id DESC LIMIT 30"
+      ).catch((e: any) => (isMissingTableError(e) ? [] : Promise.reject(e)))) as any[];
+      return Response.json({
+        success: true,
+        versions: rows.map((r) => ({
+          version: Number(r.id),
+          created_at: toUtcIso(r.created_at),
+          created_by: r.created_by || "-",
+          product_count: Number(r.product_count || 0),
+          source_note: r.source_note || "",
+          restored_from: r.restored_from ? Number(r.restored_from) : null,
+        })),
+      });
     }
 
     if (action === "delta") {
@@ -2571,6 +2670,42 @@ export async function POST(req: Request) {
       body = {};
     }
     const action = searchParams.get("action") || body?.action;
+
+    if (action === "master_product_save" || action === "master_product_restore") {
+      const userName = String(body?.user_name || "").trim().slice(0, 128);
+      const userRole = String(body?.user_role || "").trim().toLowerCase();
+      // Sama dengan isOwnerUser / isCoAdminUser di lib/firestoreService.ts (Owner & Co-Admin).
+      const allowedMasterEditors = ["farhan", "farrhan", "ffuegoleon@gmail.com", "farhaangs12@gmail.com", "melin", "melinda", "melinda gita wismaya", "melinda.gita.wismaya@mhealth.tech"];
+      if (!userName || !["owner", "admin"].includes(userRole) || !allowedMasterEditors.includes(userName.toLowerCase())) {
+        return Response.json({ success: false, error: "Hanya Owner atau Admin yang boleh mengubah master produk." }, { status: 403 });
+      }
+      await ensureMasterProductTable(conn);
+      let products: unknown[] = [];
+      let restoredFrom: number | null = null;
+      let note = String(body?.source_note || "").trim().slice(0, 255);
+      if (action === "master_product_restore") {
+        restoredFrom = Number(body?.version || 0);
+        const rows = (await conn.execute("SELECT data_json FROM master_product_versions WHERE id = ? LIMIT 1", [restoredFrom])) as any[];
+        if (!rows?.[0]) return Response.json({ success: false, error: `Versi ${restoredFrom} tidak ditemukan.` }, { status: 404 });
+        products = JSON.parse(String(rows[0].data_json || "[]"));
+        note = `Dikembalikan dari versi ${restoredFrom}`;
+      } else {
+        products = Array.isArray(body?.products) ? body.products : [];
+      }
+      const valid = products.filter(
+        (p: any) => p && typeof p === "object" && String(p.namaBarang || "").trim() && String(p.kategori || "").trim()
+      );
+      if (valid.length === 0 || valid.length > 100000) {
+        return Response.json({ success: false, error: "Daftar produk kosong atau tidak valid." }, { status: 400 });
+      }
+      const result = (await conn.execute(
+        "INSERT INTO master_product_versions (created_by, product_count, source_note, restored_from, data_json) VALUES (?, ?, ?, ?, ?)",
+        [userName, valid.length, note, restoredFrom, JSON.stringify(valid)],
+        { fullResult: true }
+      )) as any;
+      masterProductVersionCache = null;
+      return Response.json({ success: true, version: Number(result?.lastInsertId || 0), product_count: valid.length });
+    }
 
     // 0. Mark QC Done (Tindakan Admin: Selesai proses di Report QC)
     // 0. Mark ALL QC Done (Tandai Semua Selesai Sekaligus - Bulletproof INSERT ... ON DUPLICATE KEY UPDATE)
@@ -4183,9 +4318,12 @@ export async function POST(req: Request) {
           } else if (!katProd) {
             katProd = "FARMA";
           }
-          const isPrinted = item.status_cetak ? 1 : 0;
-          const pAt = item.printed_at || null;
-          const pBy = item.printed_by || null;
+          // Zero System-Print: kiriman "sudah cetak" tanpa nama user tidak dianggap cetak.
+          // Faktur yang SUDAH tercetak di database tetap dipertahankan oleh aturan ON DUPLICATE KEY di bawah (tidak muncul kembali).
+          const pByRaw = item.printed_by || null;
+          const isPrinted = item.status_cetak && hasValidPrinterName(pByRaw) ? 1 : 0;
+          const pAt = isPrinted ? item.printed_at || null : null;
+          const pBy = isPrinted ? pByRaw : null;
           const totalHarga = Number(item.total_harga || item.totalHarga || 0);
           const itemsJson = Array.isArray(item.items) && item.items.length > 0 ? JSON.stringify(item.items) : null;
 
@@ -4354,6 +4492,13 @@ export async function POST(req: Request) {
       }
       const printedAt = body.printedAt || null;
       const printedBy = body.printedBy || null;
+      // Zero System-Print: tandai cetak WAJIB menyertakan nama user pencetak.
+      if (!hasValidPrinterName(printedBy)) {
+        return Response.json(
+          { success: false, error: "Tandai cetak ditolak: nama user pencetak wajib ada (sistem dilarang menandai Done Print)." },
+          { status: 400 }
+        );
+      }
 
       const CHUNK_SIZE = 100;
       for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
@@ -4616,6 +4761,7 @@ export async function POST(req: Request) {
       const keysToDelete: string[] = [];
       const rowsToUpsert: any[] = [];
       const keysToMarkPrinted: string[] = [];
+      const printStampByKey = new Map<string, { at: string | null; by: string }>();
 
       for (const r of allRows) {
         const k = String(r.invoice_key || "");
@@ -4639,8 +4785,10 @@ export async function POST(req: Request) {
           if (baseSO === compSO || !isDiffMonth) {
             // Same transaction / same month duplicate -> delete the composite ghost and preserve printed status on base!
             keysToDelete.push(k);
-            if (Number(r.status_cetak) === 1 && Number(existingBase.status_cetak) !== 1) {
+            // Pindahkan cetak user dari baris ganda ke baris utama HANYA bila nama pencetaknya ada (Zero System-Print).
+            if (Number(r.status_cetak) === 1 && Number(existingBase.status_cetak) !== 1 && hasValidPrinterName(r.printed_by)) {
               keysToMarkPrinted.push(canonicalBaseKey);
+              printStampByKey.set(canonicalBaseKey, { at: r.printed_at || null, by: String(r.printed_by).trim() });
             }
           }
         } else {
@@ -4720,9 +4868,13 @@ export async function POST(req: Request) {
         );
       }
 
-      if (keysToMarkPrinted.length > 0) {
-        const ph = keysToMarkPrinted.map(() => "?").join(", ");
-        await conn.execute(`UPDATE fakturs_archive SET status_cetak = 1 WHERE invoice_key IN (${ph})`, keysToMarkPrinted);
+      for (const key of keysToMarkPrinted) {
+        const stamp = printStampByKey.get(key);
+        if (!stamp) continue;
+        await conn.execute(
+          "UPDATE fakturs_archive SET status_cetak = 1, printed_at = ?, printed_by = ? WHERE invoice_key = ? AND status_cetak <> 1",
+          [stamp.at, stamp.by, key]
+        );
       }
 
       const CHUNK = 100;
