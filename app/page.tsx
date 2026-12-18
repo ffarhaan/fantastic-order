@@ -68,7 +68,8 @@ const ReportQcView = dynamic(() => import("@/components/ReportQcView"), { ssr: f
 const AccountApprovalModal = dynamic(() => import("@/components/AccountApprovalModal"), { ssr: false });
 const ExportExcelModal = dynamic(() => import("@/components/ExportExcelModal"), { ssr: false });
 const ReturnsView = dynamic(() => import("@/components/ReturnsView"), { ssr: false });
-const CustomersView = dynamic(() => import("@/components/CustomersView"), { ssr: false });
+// Master Customer = cermin 4 tab Google Sheet "DATA CUSTOMER MAI & MBI" (sinkron 2 arah).
+const CustomersView = dynamic(() => import("@/components/SheetCustomersView"), { ssr: false });
 const DatabaseStatsModal = dynamic(() => import("@/components/DatabaseStatsModal"), { ssr: false });
 const ActivityLogModal = dynamic(() => import("@/components/ActivityLogModal"), { ssr: false });
 const HowToUseModal = dynamic(() => import("@/components/HowToUseModal"), { ssr: false });
