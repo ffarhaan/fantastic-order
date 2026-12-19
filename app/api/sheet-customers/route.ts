@@ -486,6 +486,30 @@ export async function POST(req: Request) {
       const rows: IncomingRow[] = Array.isArray(body?.rows) ? body.rows : [];
       const deleteKeys: string[] = Array.isArray(body?.deleteKeys) ? body.deleteKeys.map(String).filter(Boolean) : [];
 
+      // Jalur cepat: script hanya membaca baris yang diedit (tanpa memeriksa ID kembar di seluruh tab).
+      // Server memastikan kunci itu memang milik baris yang sama; bila ragu -> conflict, script membaca penuh.
+      if (body?.fast === true) {
+        const fastRows = rows.filter((r) => r && r.key).slice(0, 50);
+        if (fastRows.length !== rows.length || fastRows.length === 0) {
+          return Response.json({ success: false, conflict: true });
+        }
+        const keys = fastRows.map((r) => String(r.key).slice(0, 150));
+        const owned = (await conn.execute(
+          `SELECT row_key, row_no FROM sheet_customer_rows WHERE tab = ? AND is_deleted = 0 AND (${keys
+            .map(() => "row_key = ? OR row_key LIKE ?")
+            .join(" OR ")})`,
+          [tab.id, ...keys.flatMap((k) => [k, k.replace(/[\\%_]/g, (m) => "\\" + m) + "#%"])]
+        )) as Array<{ row_key: string; row_no: number }>;
+        for (const r of fastRows) {
+          const k = String(r.key).slice(0, 150);
+          const same = owned.filter((o) => o.row_key === k || o.row_key.startsWith(k + "#"));
+          // Ada kembaran (#2), atau kunci ini tercatat di nomor baris lain -> periksa penuh.
+          if (same.some((o) => o.row_key !== k) || same.some((o) => Number(o.row_no) !== Number(r.rowNo || 0))) {
+            return Response.json({ success: false, conflict: true });
+          }
+        }
+      }
+
       const { changed, changedRows } = await writeMirrorRows(conn, tab.id, headers, rows, "Google Sheet");
       let deleted = 0;
       if (deleteKeys.length) {
