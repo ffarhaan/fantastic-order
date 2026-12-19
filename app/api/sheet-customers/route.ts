@@ -14,7 +14,15 @@
 // File ini terpisah dari app/api/tidb/route.ts agar alur faktur tidak tersentuh.
 // =====================================================================
 import { getTiDBClient } from "@/lib/tidb";
-import { SHEET_TABS, getSheetTab, SheetTabId } from "@/lib/sheetCustomerConfig";
+import {
+  SHEET_TABS,
+  getSheetTab,
+  SheetTabId,
+  DISPLAY_COLUMNS,
+  DisplayColumn,
+  toDisplayRow,
+  onlyDisplayColumns,
+} from "@/lib/sheetCustomerConfig";
 import crypto from "crypto";
 import zlib from "zlib";
 
@@ -155,6 +163,7 @@ async function broadcastCustomersSignal() {
 // Tabel `customers` (dipakai portal komplain & retur): hanya dari tab MBI / MAI.
 // Sel kosong di sheet TIDAK menghapus isi lama (COALESCE + NULLIF).
 // ---------------------------------------------------------------------
+// ISBP: hanya kolom non-pribadi. NIK/NPWP/nama & alamat pemilik NPWP TIDAK lagi diperbarui dari sheet.
 const CUSTOMER_FIELD_MAP: Record<"MBI" | "MAI", Array<[string, string, number]>> = {
   MBI: [
     ["CUSTOMER ID ORACLE", "customer_id_oracle", 64],
@@ -163,26 +172,10 @@ const CUSTOMER_FIELD_MAP: Record<"MBI" | "MAI", Array<[string, string, number]>>
     ["NO TELF APJ", "phone", 64],
     ["Alamat email", "email", 255],
     ["Default Billing Address", "address", 60000],
-    ["VAT ID", "vat_id", 64],
-    ["NIK NUMBER (npwp 16 digit)", "nik", 64],
-    ["NAMA PEMILIK NPWP", "owner_name", 255],
-    ["ALAMAT WAJIB PAJAK", "owner_address", 60000],
     ["IZIN APOTEK/KLINIK/PBF/RS NUMBER", "sia_number", 128],
     ["SIA EXPIRED DATE", "sia_expired", 64],
     ["SIPA NUMBER", "sipa_number", 128],
     ["SIPA EXPIRED DATE", "sipa_expired", 64],
-    ["NAMA APJ", "apj_name", 255],
-    ["KODE SIPNAP", "sipnap_code", 64],
-    ["SITE NUMBER (BILL TO)", "site_bill_to", 64],
-    ["SITE NUMBER (SHIP TO)", "site_ship_to", 64],
-    ["MBI BRANCH", "branch", 128],
-    ["Zone", "zone", 128],
-    ["KATEGORI CUSTOMER", "category", 64],
-    ["BRANCH NAME HALODOC FOR PHARMA", "halodoc_pharma", 255],
-    ["LIST APOTEK 2P AKTIF", "is_active_2p", 64],
-    ["COA - REC", "coa_rec", 128],
-    ["COA - REV", "coa_rev", 128],
-    ["SUDAH PERNAH ORDER/BELUM", "order_status", 64],
   ],
   MAI: [
     ["CUSTOMER ID ORACLE", "customer_id_oracle", 64],
@@ -191,19 +184,10 @@ const CUSTOMER_FIELD_MAP: Record<"MBI" | "MAI", Array<[string, string, number]>>
     ["PHONE NUMBER", "phone", 64],
     ["Alamat email", "email", 255],
     ["Default Billing Address", "address", 60000],
-    ["NPWP", "vat_id", 64],
-    ["NIK NUMBER", "nik", 64],
-    ["NAMA PEMILIK NPWP", "owner_name", 255],
-    ["ALAMAT WAJIB PAJAK", "owner_address", 60000],
     ["IZIN APOTEK/KLINIK/PBF/RS", "sia_number", 128],
     ["SIA EXPIRED DATE", "sia_expired", 64],
     ["SIPA NUMBER", "sipa_number", 128],
     ["SIPA EXPIRED DATE", "sipa_expired", 64],
-    ["NAMA APJ", "apj_name", 255],
-    ["KODE SIPNAP", "sipnap_code", 64],
-    ["MAI BRANCH", "branch", 128],
-    ["Zone", "zone", 128],
-    ["KATEGORI CUSTOMER", "category", 64],
   ],
 };
 const CUSTOMER_ID_HEADER: Record<"MBI" | "MAI", string> = { MBI: "CUSTOMER ID", MAI: "ID Pelanggan" };
@@ -280,12 +264,10 @@ async function writeMirrorRows(
     });
     if (toWrite.length === 0) continue;
     const params: any[] = [];
+    const tabCfg = getSheetTab(tab)!;
     const tuples = toWrite.map((r) => {
-      const obj: RowObj = {};
-      for (const h of headers) {
-        const v = cleanVal(r.values[h]);
-        if (v) obj[h] = v;
-      }
+      // ISBP: salinan di database aplikasi hanya berisi 14 kolom tampilan.
+      const obj: RowObj = toDisplayRow(tabCfg, r.values || {});
       params.push(tab, String(r.key).slice(0, 160), Number(r.rowNo || 0), JSON.stringify(obj), r.hash, now, updatedBy.slice(0, 128));
       return "(?, ?, ?, ?, ?, 0, ?, ?)";
     });
@@ -379,9 +361,14 @@ export async function GET(req: Request) {
       const tabs: Record<string, any> = {};
       for (const t of SHEET_TABS) {
         const r = rows.find((x) => x.tab === t.id);
+        const srcFormula = new Set(parseJson<string[]>(r?.formula_cols_json, []));
         tabs[t.id] = {
-          headers: parseJson<string[]>(r?.headers_json, []),
-          formulaCols: parseJson<string[]>(r?.formula_cols_json, []),
+          synced: parseJson<string[]>(r?.headers_json, []).length > 0,
+          // Kolom tampilan yang di sheet berisi rumus (tidak bisa diubah dari aplikasi).
+          formulaCols: DISPLAY_COLUMNS.filter((c) => {
+            const src = t.columnMap[c];
+            return Boolean(src && srcFormula.has(src));
+          }),
           rowCount: Number(r?.row_count || 0),
           updatedMs: Number(r?.updated_ms || 0),
         };
@@ -409,7 +396,7 @@ export async function GET(req: Request) {
         success: true,
         tab: tab.id,
         asOf,
-        rows: rows.map((r) => [r.row_key, Number(r.row_no || 0), parseJson<RowObj>(r.data_json, {})]),
+        rows: rows.map((r) => [r.row_key, Number(r.row_no || 0), onlyDisplayColumns(parseJson<RowObj>(r.data_json, {}))]),
         nextCursor: rows.length === limit ? rows[rows.length - 1].row_key : null,
       };
       const versioned = Boolean(searchParams.get("v"));
@@ -441,7 +428,7 @@ export async function GET(req: Request) {
           success: true,
           tab: tab.id,
           serverMs,
-          rows: rows.map((r) => [r.row_key, Number(r.row_no || 0), Number(r.is_deleted) === 1 ? null : parseJson<RowObj>(r.data_json, {})]),
+          rows: rows.map((r) => [r.row_key, Number(r.row_no || 0), Number(r.is_deleted) === 1 ? null : onlyDisplayColumns(parseJson<RowObj>(r.data_json, {}))]),
         },
         { "Cache-Control": "no-store" }
       );
@@ -603,13 +590,19 @@ export async function POST(req: Request) {
       if (headers.length === 0) {
         return Response.json({ success: false, error: "Tab ini belum pernah disinkronkan dari Google Sheet." }, { status: 409 });
       }
+      // Perubahan datang dengan nama kolom TAMPILAN; diterjemahkan ke nama kolom asli sheet.
       const rawChanges = body?.changes && typeof body.changes === "object" ? body.changes : {};
-      const changes: RowObj = {};
-      for (const [h, v] of Object.entries(rawChanges)) {
-        if (!headers.includes(h)) continue;
-        if (formulaCols.has(h)) continue; // kolom rumus tidak boleh ditimpa
-        if (!isCreate && tab.keyHeaders.includes(h)) continue; // kunci baris tidak diubah lewat aplikasi
-        changes[h] = cleanVal(v).slice(0, 5000);
+      const changes: RowObj = {}; // kunci = kolom tampilan
+      const sourceChanges: RowObj = {}; // kunci = kolom asli sheet
+      for (const [col, v] of Object.entries(rawChanges)) {
+        if (!(DISPLAY_COLUMNS as readonly string[]).includes(col)) continue;
+        const src = tab.columnMap[col as DisplayColumn];
+        if (!src || !headers.includes(src)) continue;
+        if (formulaCols.has(src)) continue; // kolom rumus tidak boleh ditimpa
+        if (!isCreate && tab.keyColumns.includes(col as DisplayColumn)) continue; // kunci baris tidak diubah lewat aplikasi
+        const val = cleanVal(v).slice(0, 5000);
+        changes[col] = val;
+        sourceChanges[src] = val;
       }
       if (Object.keys(changes).length === 0) {
         return Response.json({ success: false, error: "Tidak ada kolom yang boleh diubah." }, { status: 400 });
@@ -625,7 +618,7 @@ export async function POST(req: Request) {
       if (!isCreate && (!cur?.[0] || Number(cur[0].is_deleted) === 1)) {
         return Response.json({ success: false, error: "Baris tidak ditemukan." }, { status: 404 });
       }
-      const merged: RowObj = { ...parseJson<RowObj>(cur?.[0]?.data_json, {}), ...changes };
+      const merged: RowObj = { ...onlyDisplayColumns(parseJson<RowObj>(cur?.[0]?.data_json, {})), ...changes };
       for (const k of Object.keys(merged)) if (!merged[k]) delete merged[k];
       const now = Date.now();
       // row_hash dikosongkan: pencocokan berikutnya mengambil ulang baris persis dari sheet.
@@ -636,13 +629,20 @@ export async function POST(req: Request) {
            updated_ms = VALUES(updated_ms), updated_by = VALUES(updated_by)`,
         [tab.id, rowKey, JSON.stringify(merged), now, userName]
       );
-      if (tab.id === "MBI" || tab.id === "MAI") await upsertCustomersTable(conn, tab.id, [merged]);
+      if (tab.id === "MBI" || tab.id === "MAI") {
+        const srcRow: RowObj = {};
+        for (const col of DISPLAY_COLUMNS) {
+          const src = tab.columnMap[col];
+          if (src && merged[col]) srcRow[src] = merged[col];
+        }
+        await upsertCustomersTable(conn, tab.id, [srcRow]);
+      }
       if (isCreate) await saveMeta(conn, tab.id, null, null, true);
       else await conn.execute("UPDATE sheet_customer_meta SET updated_ms = ? WHERE tab = ?", [now, tab.id]);
 
       const ins = (await conn.execute(
         "INSERT INTO sheet_customer_queue (tab, row_key, payload_json, created_ms) VALUES (?, ?, ?, ?)",
-        [tab.id, rowKey, JSON.stringify({ changes, create: isCreate, user: userName }), now],
+        [tab.id, rowKey, JSON.stringify({ changes: sourceChanges, create: isCreate, user: userName }), now],
         { fullResult: true }
       )) as any;
       const queueId = Number(ins?.lastInsertId || 0);
@@ -650,7 +650,11 @@ export async function POST(req: Request) {
 
       let sheet: { delivered: boolean; result?: any; error?: string } = { delivered: false, error: "Antrean tidak tercatat." };
       if (queueId) sheet = await pushQueueToSheet(conn, [queueId]);
-      const skipped = sheet.result?.skipped || [];
+      const skippedSrc: string[] = sheet.result?.skipped || [];
+      const skipped = DISPLAY_COLUMNS.filter((c) => {
+        const src = tab.columnMap[c];
+        return Boolean(src && skippedSrc.includes(src));
+      });
       return Response.json({
         success: true,
         row: merged,

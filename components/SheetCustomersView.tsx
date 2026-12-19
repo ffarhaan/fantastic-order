@@ -10,7 +10,15 @@
 import { Component, ErrorInfo, ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppUser } from "@/components/LoginModal";
 import { subscribeToRealtimeSignal, isSuperAdminUser } from "@/lib/firestoreService";
-import { SHEET_TABS, SheetTabConfig, SheetTabId, computeRowKey, getSheetTab } from "@/lib/sheetCustomerConfig";
+import {
+  SHEET_TABS,
+  SheetTabConfig,
+  SheetTabId,
+  DISPLAY_COLUMNS,
+  DisplayColumn,
+  computeRowKey,
+  getSheetTab,
+} from "@/lib/sheetCustomerConfig";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -40,7 +48,7 @@ interface SheetRow {
   search: string;
 }
 interface TabMeta {
-  headers: string[];
+  synced: boolean;
   formulaCols: string[];
   rowCount: number;
   updatedMs: number;
@@ -57,6 +65,8 @@ interface Props {
 }
 
 const API = "/api/sheet-customers";
+const NAMA_COL = "NAMA APOTEK/RS/PBF/KLINIK";
+const ALL_COLUMNS: string[] = [...DISPLAY_COLUMNS];
 
 // ---------------------------------------------------------------------
 // Tanggal kedaluwarsa (format sheet: dd/mm/yyyy atau angka tanggal Excel)
@@ -90,9 +100,9 @@ function daysUntil(val: unknown): number | null {
   return Math.round((d.getTime() - now.getTime()) / 86400000);
 }
 
-function licenseState(tab: SheetTabConfig, data: RowObj): "EXPIRED" | "EXPIRING" | "SAFE" {
-  const a = daysUntil(data[tab.siaExpHeader]);
-  const b = daysUntil(data[tab.sipaExpHeader]);
+function licenseState(data: RowObj): "EXPIRED" | "EXPIRING" | "SAFE" {
+  const a = daysUntil(data["EXP SIA"]);
+  const b = daysUntil(data["EXP SIPA"]);
   if ((a !== null && a < 0) || (b !== null && b < 0)) return "EXPIRED";
   if ((a !== null && a <= 90) || (b !== null && b <= 90)) return "EXPIRING";
   return "SAFE";
@@ -105,7 +115,14 @@ function toSheetRow(key: string, rowNo: number, data: RowObj): SheetRow {
 // ---------------------------------------------------------------------
 // IndexedDB (cache per tab) — terpisah dari cache faktur.
 // ---------------------------------------------------------------------
-const IDB_NAME = "sheet_customer_cache_db";
+// v2: hanya 14 kolom (ISBP). Cache lama "sheet_customer_cache_db" berisi kolom pribadi -> dihapus.
+const IDB_NAME = "sheet_customer_cache_v2";
+const OLD_IDB_NAMES = ["sheet_customer_cache_db"];
+function purgeOldCaches() {
+  try {
+    for (const n of OLD_IDB_NAMES) indexedDB.deleteDatabase(n);
+  } catch {}
+}
 const IDB_STORE = "tabs";
 
 function openIdb(): Promise<IDBDatabase | null> {
@@ -338,7 +355,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
           let cursor = "";
           let minAsOf = Number.MAX_SAFE_INTEGER;
           for (let guard = 0; guard < 40; guard++) {
-            const res = await fetch(`${API}?op=snapshot&tab=${tab}&cursor=${encodeURIComponent(cursor)}&v=${day}`);
+            const res = await fetch(`${API}?op=snapshot&tab=${tab}&cursor=${encodeURIComponent(cursor)}&v=s2-${day}`);
             const json = await res.json();
             if (!json?.success) throw new Error(json?.error || "Gagal memuat data tab.");
             minAsOf = Math.min(minAsOf, Number(json.asOf || Date.now()));
@@ -365,6 +382,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
 
   // Muat awal: info tab + tab yang aktif.
   useEffect(() => {
+    purgeOldCaches();
     fetchMeta().catch((e) => setLoadError(String(e?.message || e)));
   }, [fetchMeta]);
   useEffect(() => {
@@ -407,7 +425,8 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
 
   const tab = getSheetTab(activeTab)!;
   const tabMeta = meta[activeTab];
-  const headers = useMemo(() => tabMeta?.headers || [], [tabMeta]);
+  // ISBP: semua tab menampilkan 14 kolom yang sama. Kolom yang tidak dimiliki tab (mis. NO ID MAI di tab MBI) kosong & terkunci.
+  const headers = ALL_COLUMNS;
   const formulaSet = useMemo(() => new Set(tabMeta?.formulaCols || []), [tabMeta]);
   const visibleHeaders = useMemo(() => {
     const hidden = new Set(hiddenCols[activeTab] || []);
@@ -421,7 +440,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, version]);
 
-  const statusHeader = tab.statusHeaders[0];
+  const statusHeader = tab.statusColumn;
   const statusOptions = useMemo(() => {
     const m = new Map<string, number>();
     for (const r of allRows) {
@@ -434,7 +453,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
   const counts = useMemo(() => {
     let expiring = 0, expired = 0, safe = 0;
     for (const r of allRows) {
-      const s = licenseState(tab, r.data);
+      const s = licenseState(r.data);
       if (s === "EXPIRED") expired++;
       else if (s === "EXPIRING") expiring++;
       else safe++;
@@ -446,7 +465,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
     let list = allRows;
     if (debounced) list = list.filter((r) => r.search.includes(debounced));
     if (statusFilter !== "ALL") list = list.filter((r) => (r.data[statusHeader] || "").toUpperCase() === statusFilter);
-    if (licenseFilter !== "ALL") list = list.filter((r) => licenseState(tab, r.data) === licenseFilter);
+    if (licenseFilter !== "ALL") list = list.filter((r) => licenseState(r.data) === licenseFilter);
     return list;
   }, [allRows, debounced, statusFilter, licenseFilter, statusHeader, tab]);
 
@@ -484,7 +503,8 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
     const changes: RowObj = {};
     for (const h of headers) {
       if (formulaSet.has(h)) continue;
-      if (!isCreate && t.keyHeaders.includes(h)) continue;
+      if (!isCreate && t.keyColumns.includes(h as DisplayColumn)) continue;
+      if (!t.columnMap[h as DisplayColumn]) continue;
       const before = editing.row?.data[h] || "";
       const after = String(form[h] ?? "").trim();
       if (after !== before) changes[h] = after;
@@ -495,8 +515,8 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
     }
     const rowKey = isCreate ? computeRowKey(t, form) : editing.row!.key;
     if (isCreate) {
-      if (!rowKey || !String(form[t.nameHeader] || "").trim()) {
-        showToast(`Isi ${t.keyHeaders.join(" / ")} dan ${t.nameHeader} dulu.`, "warn");
+      if (!rowKey || !String(form[NAMA_COL] || "").trim()) {
+        showToast(`Isi ${t.keyColumns.join(" / ")} dan ${NAMA_COL} dulu.`, "warn");
         return;
       }
       if (tabsRef.current[t.id]?.rows.has(rowKey)) {
@@ -547,7 +567,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
 
   const st = tabsRef.current[activeTab];
   const isLoadingActive = loadingTab === activeTab && !st?.loaded;
-  const neverSynced = Boolean(tabMeta) && headers.length === 0;
+  const neverSynced = Boolean(tabMeta) && !tabMeta.synced;
 
   return (
     <div className="space-y-4">
@@ -832,7 +852,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
             <div className="p-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
               <h3 className="font-bold text-base text-zinc-900 dark:text-white flex items-center gap-2">
                 {editing.row ? <Pencil className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
-                {editing.row ? editing.row.data[editing.tab.nameHeader] || editing.row.key : `Tambah Apotek — ${editing.tab.label}`}
+                {editing.row ? editing.row.data[NAMA_COL] || editing.row.key : `Tambah Apotek — ${editing.tab.label}`}
               </h3>
               <button type="button" onClick={() => !saving && setEditing(null)} className="text-zinc-400 hover:text-zinc-700">
                 <X className="w-5 h-5" />
@@ -840,9 +860,12 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
             </div>
             <div className="p-4 overflow-auto grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               {headers.map((h) => {
-                const isKey = editing.tab.keyHeaders.includes(h);
-                const locked = !editing.tab.editableInApp || !canEdit || formulaSet.has(h) || (Boolean(editing.row) && isKey);
-                const reason = formulaSet.has(h)
+                const isKey = editing.tab.keyColumns.includes(h as DisplayColumn);
+                const missing = !editing.tab.columnMap[h as DisplayColumn];
+                const locked = missing || !editing.tab.editableInApp || !canEdit || formulaSet.has(h) || (Boolean(editing.row) && isKey);
+                const reason = missing
+                  ? "Kolom ini tidak ada di tab ini"
+                  : formulaSet.has(h)
                   ? "Kolom rumus — otomatis dari sheet"
                   : Boolean(editing.row) && isKey
                   ? "ID baris — ubah di Google Sheet"
@@ -855,7 +878,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
                 return (
                   <label key={h} className={long ? "sm:col-span-2" : ""}>
                     <span className="block font-bold text-zinc-700 dark:text-zinc-300 mb-1">
-                      {h} {!editing.row && (isKey || h === editing.tab.nameHeader) && <span className="text-rose-500">*</span>}
+                      {h} {!editing.row && (isKey || h === NAMA_COL) && <span className="text-rose-500">*</span>}
                     </span>
                     {long ? (
                       <textarea
@@ -882,11 +905,11 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
             </div>
             <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
               <div>
-                {editing.row && onSelectCustomerForFilter && editing.row.data[editing.tab.nameHeader] && (
+                {editing.row && onSelectCustomerForFilter && editing.row.data[NAMA_COL] && (
                   <button
                     type="button"
                     onClick={() => {
-                      onSelectCustomerForFilter(editing.row!.data[editing.tab.nameHeader]);
+                      onSelectCustomerForFilter(editing.row!.data[NAMA_COL]);
                       setEditing(null);
                     }}
                     className="px-3 py-2 rounded-xl text-xs font-bold bg-zinc-100 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300"
