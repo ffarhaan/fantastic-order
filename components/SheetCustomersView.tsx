@@ -77,6 +77,12 @@ const MONTHS_ID: Record<string, number> = {
   nov: 10, november: 10, des: 11, desember: 11, dec: 11,
 };
 
+const STATUS_FILTERS: Array<{ column: DisplayColumn; label: string }> = [
+  { column: "STATUS MERCHANT MAI", label: "Status MAI" },
+  { column: "STATUS MERCHANT MBI", label: "Status MBI" },
+  { column: "STATUS DATA", label: "Status Data" },
+];
+
 function parseSheetDate(val: unknown): Date | null {
   const s = String(val ?? "").trim();
   if (!s || s === "-") return null;
@@ -265,7 +271,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
 
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
-  const [statusFilter, setStatusFilter] = useState("ALL");
+  const [statusFilters, setStatusFilters] = useState<Record<string, string>>({});
   const [licenseFilter, setLicenseFilter] = useState<"ALL" | "EXPIRING" | "EXPIRED" | "SAFE">("ALL");
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
@@ -290,7 +296,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
     const t = setTimeout(() => setDebounced(search.trim().toLowerCase()), 180);
     return () => clearTimeout(t);
   }, [search]);
-  useEffect(() => setPage(0), [debounced, statusFilter, licenseFilter, activeTab, pageSize]);
+  useEffect(() => setPage(0), [debounced, statusFilters, licenseFilter, activeTab, pageSize]);
 
   const fetchMeta = useCallback(async () => {
     const res = await fetch(`${API}?op=meta`, { cache: "no-store" });
@@ -440,15 +446,18 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, version]);
 
-  const statusHeader = tab.statusColumn;
-  const statusOptions = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const r of allRows) {
-      const v = (r.data[statusHeader] || "").toUpperCase();
-      if (v) m.set(v, (m.get(v) || 0) + 1);
-    }
-    return Array.from(m.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12).map((e) => e[0]);
-  }, [allRows, statusHeader]);
+  // 3 filter terpisah; pilihan diambil dari isi data, filter tanpa isi disembunyikan.
+  const statusFilterDefs = useMemo(() => {
+    return STATUS_FILTERS.map((def) => {
+      const m = new Map<string, number>();
+      for (const r of allRows) {
+        const v = (r.data[def.column] || "").trim().toUpperCase();
+        if (v) m.set(v, (m.get(v) || 0) + 1);
+      }
+      const options = Array.from(m.entries()).sort((a, b) => b[1] - a[1]).slice(0, 20);
+      return { ...def, options };
+    }).filter((d) => d.options.length > 0);
+  }, [allRows]);
 
   const counts = useMemo(() => {
     let expiring = 0, expired = 0, safe = 0;
@@ -464,10 +473,13 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
   const filtered = useMemo(() => {
     let list = allRows;
     if (debounced) list = list.filter((r) => r.search.includes(debounced));
-    if (statusFilter !== "ALL") list = list.filter((r) => (r.data[statusHeader] || "").toUpperCase() === statusFilter);
+    for (const [col, val] of Object.entries(statusFilters)) {
+      if (!val || val === "ALL") continue;
+      list = list.filter((r) => (r.data[col] || "").trim().toUpperCase() === val);
+    }
     if (licenseFilter !== "ALL") list = list.filter((r) => licenseState(r.data) === licenseFilter);
     return list;
-  }, [allRows, debounced, statusFilter, licenseFilter, statusHeader, tab]);
+  }, [allRows, debounced, statusFilters, licenseFilter, tab]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const pageRows = useMemo(() => filtered.slice(page * pageSize, page * pageSize + pageSize), [filtered, page, pageSize]);
@@ -600,7 +612,7 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
                 onClick={() => {
                   setActiveTab(t.id);
                   setLicenseFilter("ALL");
-                  setStatusFilter("ALL");
+                  setStatusFilters({});
                 }}
                 className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                   isActive ? ACCENT[t.accent].active : "bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
@@ -697,18 +709,26 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2 justify-end">
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="bg-zinc-50 dark:bg-[#070b13] border border-zinc-200 dark:border-zinc-700/60 rounded-xl px-2.5 py-2 text-xs text-zinc-700 dark:text-zinc-300 font-semibold"
-          >
-            <option value="ALL">Semua {statusHeader}</option>
-            {statusOptions.map((o) => (
-              <option key={o} value={o}>
-                {o}
-              </option>
-            ))}
-          </select>
+          {statusFilterDefs.map((def) => (
+            <select
+              key={def.column}
+              value={statusFilters[def.column] || "ALL"}
+              onChange={(e) => setStatusFilters((prev) => ({ ...prev, [def.column]: e.target.value }))}
+              title={def.label}
+              className={`max-w-[14rem] bg-zinc-50 dark:bg-[#070b13] border rounded-xl px-2.5 py-2 text-xs font-semibold ${
+                (statusFilters[def.column] || "ALL") !== "ALL"
+                  ? "border-indigo-400 text-indigo-700 dark:text-indigo-300"
+                  : "border-zinc-200 dark:border-zinc-700/60 text-zinc-700 dark:text-zinc-300"
+              }`}
+            >
+              <option value="ALL">Semua {def.label}</option>
+              {def.options.map(([o, n]) => (
+                <option key={o} value={o}>
+                  {o} ({n.toLocaleString("id-ID")})
+                </option>
+              ))}
+            </select>
+          ))}
           <select
             value={pageSize}
             onChange={(e) => setPageSize(Number(e.target.value))}
