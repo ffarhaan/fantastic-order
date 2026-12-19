@@ -138,22 +138,27 @@ function hashRow(obj: RowObj, headers: string[]): string {
   return crypto.createHash("md5").update(headers.map((h) => cleanVal(obj[h])).join("\u241F")).digest("hex");
 }
 
-async function broadcastCustomersSignal() {
+// withSheetQueue: sekaligus menyalakan "lampu" sheetQueue yang dilirik script Google Sheet tiap 1 menit
+// (Web App kantor tidak bisa dipanggil dari luar, jadi sheet yang menjemput perubahan dari aplikasi).
+// Satu PATCH saja -> laptop tidak menerima sinyal tambahan; lirikan script tidak menyentuh Vercel/TiDB.
+async function broadcastCustomersSignal(withSheetQueue = false) {
   const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
   const projectId = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || "fantastic-order";
   if (!apiKey) return;
+  const now = String(Date.now());
+  const fields: Record<string, any> = {
+    customers: { integerValue: now },
+    updatedAt: { stringValue: new Date().toISOString() },
+  };
+  if (withSheetQueue) fields.sheetQueue = { integerValue: now };
+  const mask = Object.keys(fields).map((k) => `updateMask.fieldPaths=${k}`).join("&");
   try {
     await fetch(
-      `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/app_data/realtime_signals?key=${apiKey}&updateMask.fieldPaths=customers&updateMask.fieldPaths=updatedAt`,
+      `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/app_data/realtime_signals?key=${apiKey}&${mask}`,
       {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fields: {
-            customers: { integerValue: String(Date.now()) },
-            updatedAt: { stringValue: new Date().toISOString() },
-          },
-        }),
+        body: JSON.stringify({ fields }),
       }
     );
   } catch {}
@@ -373,9 +378,9 @@ export async function GET(req: Request) {
           updatedMs: Number(r?.updated_ms || 0),
         };
       }
-      const webhook = await getSetting(conn, "sheet_customer_webhook_url");
+      const linked = await getSetting(conn, "sheet_customer_linked");
       return Response.json(
-        { success: true, serverMs: Date.now(), sheetConnected: Boolean(webhook), tabs },
+        { success: true, serverMs: Date.now(), sheetConnected: Boolean(linked), tabs },
         { headers: { "Cache-Control": "no-store" } }
       );
     }
@@ -458,11 +463,15 @@ export async function POST(req: Request) {
     if (op === "register") {
       const denied = await requireToken(conn, body);
       if (denied) return denied;
+      // Tanpa webhookUrl: script hanya menandai sudah terpasang (mode jemput tiap 1 menit).
       const url = String(body?.webhookUrl || "").trim();
-      if (!/^https:\/\/script\.google\.com\//.test(url)) {
-        return Response.json({ success: false, error: "URL Web App tidak valid." }, { status: 400 });
+      if (url) {
+        if (!/^https:\/\/script\.google\.com\//.test(url)) {
+          return Response.json({ success: false, error: "URL Web App tidak valid." }, { status: 400 });
+        }
+        await setSetting(conn, "sheet_customer_webhook_url", url);
       }
-      await setSetting(conn, "sheet_customer_webhook_url", url);
+      await setSetting(conn, "sheet_customer_linked", String(Date.now()));
       return Response.json({ success: true });
     }
 
@@ -646,10 +655,12 @@ export async function POST(req: Request) {
         { fullResult: true }
       )) as any;
       const queueId = Number(ins?.lastInsertId || 0);
-      await broadcastCustomersSignal();
+      await broadcastCustomersSignal(true);
 
-      let sheet: { delivered: boolean; result?: any; error?: string } = { delivered: false, error: "Antrean tidak tercatat." };
-      if (queueId) sheet = await pushQueueToSheet(conn, [queueId]);
+      // Kirim langsung hanya bila Web App bisa dipanggil (terdaftar). Jika tidak, sheet menjemputnya (±1 menit).
+      let sheet: { delivered: boolean; result?: any; error?: string } = { delivered: false };
+      const hasWebhook = Boolean(await getSetting(conn, "sheet_customer_webhook_url"));
+      if (queueId && hasWebhook) sheet = await pushQueueToSheet(conn, [queueId]);
       const skippedSrc: string[] = sheet.result?.skipped || [];
       const skipped = DISPLAY_COLUMNS.filter((c) => {
         const src = tab.columnMap[c];
@@ -659,6 +670,7 @@ export async function POST(req: Request) {
         success: true,
         row: merged,
         sheetDelivered: sheet.delivered,
+        sheetQueued: !sheet.delivered && queueId > 0,
         sheetError: sheet.delivered ? undefined : sheet.error,
         skippedFormulaCells: skipped,
       });

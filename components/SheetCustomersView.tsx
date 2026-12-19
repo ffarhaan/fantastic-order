@@ -550,7 +550,12 @@ function SheetCustomersContent({ onSelectCustomerForFilter, currentUser }: Props
           skipped.length ? "warn" : "ok"
         );
       } else {
-        showToast(`Tersimpan di aplikasi, tapi belum sampai ke Google Sheet (${json.sheetError || "antre"}). Akan dikirim otomatis.`, "warn");
+        showToast(
+          json.sheetQueued && !json.sheetError
+            ? "✓ Tersimpan. Akan masuk ke Google Sheet dalam ±1 menit."
+            : `Tersimpan di aplikasi, tapi belum sampai ke Google Sheet (${json.sheetError || "antre"}). Akan dikirim otomatis.`,
+          json.sheetQueued && !json.sheetError ? "ok" : "warn"
+        );
       }
     } catch (e: any) {
       showToast(`Gagal menyimpan: ${e?.message || e}`, "err");
